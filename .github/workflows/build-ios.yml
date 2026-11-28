@@ -91,29 +91,37 @@ jobs:
           cat out/zetaria-ios-core-check.txt
 
       - name: Buscar el servidor de compilaciones del núcleo (solo lectura)
-        # No modifica nada. Etapa 5: el servidor devolvió 403 al listar; aquí se prueba con
-        # cabeceras de navegador y por descarga directa, y se lee flake.nix (cómo se compila el núcleo).
+        # No modifica nada. Etapa 6: el servidor responde con cabeceras de navegador; se lee su HTML
+        # para sacar los nombres reales de proyecto/jobset y se prueba la descarga de cada uno.
         if: always()
         continue-on-error: true
         run: |
           mkdir -p out
           UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          HY=https://ci.zw3rk.com
           JOB='aarch64-darwin.aarch64-darwin-ios:lib:simplex-chat'
           {
-            echo "== flake.nix: líneas sobre iOS / darwin / hydra =="
-            grep -nE "ios|hydraJobs|darwin" src/flake.nix | head -80 || echo "(sin flake.nix)"
+            echo "== flake.nix líneas 70-125 (cómo se arma el paquete de iOS) =="
+            sed -n 70,125p src/flake.nix
             echo
-            echo "== Cabeceras del servidor (HTTP y servidor) =="
-            for u in https://ci.zw3rk.com/ https://ci.zw3rk.com/jobset/zw3rk/simplex-chat https://ci.zw3rk.com/project/zw3rk; do
-              echo "--- $u"
-              curl -sS -m 30 -I -A "$UA" "$u" 2>&1 | grep -iE "^HTTP|^server|^cf-|^location|curl:" | head -6
-            done
+            echo "== Proyectos que enlaza la página principal =="
+            curl -sSL -m 40 -A "$UA" "$HY/" -o hy-root.html -w "HTTP %{http_code}, %{size_download} bytes\n"
+            PROJS=$(grep -oE 'href="[^"]*/project/[^"/?#]+' hy-root.html | sed -E 's#.*/project/##' | sort -u)
+            echo "$PROJS" | head -60
             echo
-            echo "== Descargas directas (código HTTP, tipo) =="
-            for pj in zw3rk/simplex-chat zw3rk/stable zw3rk/master simplex-chat/stable simplex-chat/master simplex/stable simplex/master; do
-              U="https://ci.zw3rk.com/job/$pj/$JOB/latest/download/1"
-              R=$(curl -s -o /dev/null -m 30 -L -r 0-1023 -A "$UA" -w '%{http_code} %{content_type}' "$U" 2>&1 || true)
-              echo "$R  <- $pj"
+            echo "== Jobsets por proyecto y prueba de descarga =="
+            N=0
+            for P in $PROJS; do
+              curl -sSL -m 40 -A "$UA" "$HY/project/$P" -o hy-proj.html || continue
+              JSETS=$(grep -oE 'href="[^"]*/jobset/'"$P"'/[^"/?#]+' hy-proj.html | sed -E 's#.*/jobset/[^/]+/##' | sort -u)
+              echo "-- proyecto $P: $(echo $JSETS | tr '\n' ' ')"
+              for J in $JSETS; do
+                case "$J" in *[Ss]implex*|stable|master|main|*stable*|*master*) ;; *) continue ;; esac
+                U="$HY/job/$P/$J/$JOB/latest/download/1"
+                R=$(curl -s -o /dev/null -m 40 -L -r 0-1023 -A "$UA" -w '%{http_code} %{content_type}' "$U" 2>&1 || true)
+                echo "   $R  <- $P/$J"
+                N=$((N+1)); [ $N -ge 40 ] && break 2
+              done
             done
           } > out/zetaria-ios-hydra-check.txt 2>&1
           cat out/zetaria-ios-hydra-check.txt
