@@ -90,42 +90,6 @@ jobs:
           } > out/zetaria-ios-core-check.txt 2>&1
           cat out/zetaria-ios-core-check.txt
 
-      - name: Buscar el servidor de compilaciones del núcleo (solo lectura)
-        # No modifica nada. Etapa 6: el servidor responde con cabeceras de navegador; se lee su HTML
-        # para sacar los nombres reales de proyecto/jobset y se prueba la descarga de cada uno.
-        if: always()
-        continue-on-error: true
-        run: |
-          mkdir -p out
-          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
-          HY=https://ci.zw3rk.com
-          JOB='aarch64-darwin.aarch64-darwin-ios:lib:simplex-chat'
-          {
-            echo "== flake.nix líneas 70-125 (cómo se arma el paquete de iOS) =="
-            sed -n 70,125p src/flake.nix
-            echo
-            echo "== Proyectos que enlaza la página principal =="
-            curl -sSL -m 40 -A "$UA" "$HY/" -o hy-root.html -w "HTTP %{http_code}, %{size_download} bytes\n"
-            PROJS=$(grep -oE 'href="[^"]*/project/[^"/?#]+' hy-root.html | sed -E 's#.*/project/##' | sort -u)
-            echo "$PROJS" | head -60
-            echo
-            echo "== Jobsets por proyecto y prueba de descarga =="
-            N=0
-            for P in $PROJS; do
-              curl -sSL -m 40 -A "$UA" "$HY/project/$P" -o hy-proj.html || continue
-              JSETS=$(grep -oE 'href="[^"]*/jobset/'"$P"'/[^"/?#]+' hy-proj.html | sed -E 's#.*/jobset/[^/]+/##' | sort -u)
-              echo "-- proyecto $P: $(echo $JSETS | tr '\n' ' ')"
-              for J in $JSETS; do
-                case "$J" in *[Ss]implex*|stable|master|main|*stable*|*master*) ;; *) continue ;; esac
-                U="$HY/job/$P/$J/$JOB/latest/download/1"
-                R=$(curl -s -o /dev/null -m 40 -L -r 0-1023 -A "$UA" -w '%{http_code} %{content_type}' "$U" 2>&1 || true)
-                echo "   $R  <- $P/$J"
-                N=$((N+1)); [ $N -ge 40 ] && break 2
-              done
-            done
-          } > out/zetaria-ios-hydra-check.txt 2>&1
-          cat out/zetaria-ios-hydra-check.txt
-
       - name: Resumen de cambios
         if: always()
         run: |
@@ -180,17 +144,28 @@ jobs:
           pip install pillow
           python3 overlay/ios/ios_rebrand.py src/apps/ios overlay/.github/workflows/branding/zetaria_icon.png
 
-      - name: Descargar el núcleo de iOS (script oficial de SimpleX)
-        # Intento: el script se ejecuta sin argumentos. Si necesita alguno, su ayuda queda en el log.
-        continue-on-error: true
+      - name: Descargar el núcleo de iOS ya compilado (servidor de SimpleX)
+        # El servidor tiene un jobset por versión (v7.0.3 -> v7-0-3). El zip trae las .a ya parcheadas
+        # con mac2ios (lo hace el propio flake.nix) y Xcode las busca en apps/ios/Libraries/ios.
         shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          mkdir -p out
-          cd src
-          echo "== contenido de scripts/ios/download-libs.sh =="
-          sed -n 1,80p scripts/ios/download-libs.sh
-          echo "== ejecutando =="
-          bash scripts/ios/download-libs.sh 2>&1 | tee ../out/download-libs.log
+          set -o pipefail
+          mkdir -p out src/apps/ios/Libraries/ios
+          UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          JS=$(echo "$TAG" | tr . -)
+          URL="https://ci.zw3rk.com/job/simplex-chat-simplex-chat/$JS/aarch64-darwin.aarch64-darwin-ios:lib:simplex-chat/latest/download/1"
+          echo "Jobset: $JS" | tee out/download-libs.log
+          echo "URL: $URL" | tee -a out/download-libs.log
+          curl -fSL --retry 3 -m 900 -A "$UA" -o core.zip "$URL" 2>&1 | tee -a out/download-libs.log
+          ls -la core.zip | tee -a out/download-libs.log
+          unzip -o core.zip -d src/apps/ios/Libraries/ios | tee -a out/download-libs.log
+          ls -la src/apps/ios/Libraries/ios | tee -a out/download-libs.log
+          for f in src/apps/ios/Libraries/ios/libHSsimplex-chat*.a; do
+            echo "== plataforma de $(basename "$f") ==" | tee -a out/download-libs.log
+            otool -l "$f" 2>/dev/null | grep -m4 -A4 -E "LC_BUILD_VERSION|LC_VERSION_MIN" | tee -a out/download-libs.log || true
+          done
 
       - name: Comprobar que el núcleo nativo (Haskell) está en el repo
         shell: bash
@@ -205,6 +180,10 @@ jobs:
             echo "::error::Tras ejecutar download-libs.sh sigue sin haber librerías del núcleo (libHS*.a). Mira out/download-libs.log en el artefacto zetaria-ios-ipa."
             exit 1
           fi
+          echo "== Librerías que pide el proyecto vs las que hay en Libraries/ios =="
+          grep -oE 'libHS[A-Za-z0-9_.+-]*\.a|libffi\.a|libgmp\.a' SimpleX.xcodeproj/project.pbxproj | sort -u | while read -r f; do
+            if [ -f "Libraries/ios/$f" ]; then echo "OK     $f"; else echo "FALTA  $f"; fi
+          done
           echo "== Proyectos y esquemas =="
           xcodebuild -list -project SimpleX.xcodeproj || true
 
