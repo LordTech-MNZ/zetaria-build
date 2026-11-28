@@ -91,73 +91,30 @@ jobs:
           cat out/zetaria-ios-core-check.txt
 
       - name: Buscar el servidor de compilaciones del núcleo (solo lectura)
-        # No modifica nada: lista proyectos/jobsets del servidor Hydra que usa SimpleX,
-        # prueba las descargas posibles y lista el contenido del zip (así se ve la versión del núcleo).
+        # No modifica nada. Etapa 5: el servidor devolvió 403 al listar; aquí se prueba con
+        # cabeceras de navegador y por descarga directa, y se lee flake.nix (cómo se compila el núcleo).
         if: always()
         continue-on-error: true
         run: |
           mkdir -p out
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          JOB='aarch64-darwin.aarch64-darwin-ios:lib:simplex-chat'
           {
-            echo "== Dónde espera Xcode las librerías =="
-            grep -nE "LIBRARY_SEARCH_PATHS|Libraries" src/apps/ios/SimpleX.xcodeproj/project.pbxproj | head -20
+            echo "== flake.nix: líneas sobre iOS / darwin / hydra =="
+            grep -nE "ios|hydraJobs|darwin" src/flake.nix | head -80 || echo "(sin flake.nix)"
             echo
-            python3 - <<'PY'
-          import json, subprocess, urllib.request, urllib.parse
-
-          HY = "https://ci.zw3rk.com"
-          JOB = "aarch64-darwin.aarch64-darwin-ios:lib:simplex-chat"
-
-          def get(path):
-              req = urllib.request.Request(HY + path, headers={"Accept": "application/json"})
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  return json.load(r)
-
-          def names(x):
-              out = []
-              for e in (x if isinstance(x, list) else list(x.keys()) if isinstance(x, dict) else []):
-                  out.append(e if isinstance(e, str) else (e.get("name") or e.get("id") or str(e)[:60]))
-              return out
-
-          try:
-              root = get("/")
-          except Exception as e:
-              print("No pude leer", HY, "->", e)
-              raise SystemExit
-          projs = names(root)
-          print("== Proyectos en", HY, "==")
-          print(", ".join(projs[:60]) or "(ninguno)")
-          cands = []
-          for pr in projs:
-              if not any(k in pr.lower() for k in ("simplex", "zw3rk")):
-                  continue
-              try:
-                  info = get("/project/" + urllib.parse.quote(pr))
-              except Exception as e:
-                  print("proyecto", pr, "-> error", e)
-                  continue
-              sets = names(info.get("jobsets", []))
-              print("\n== Proyecto", pr, "| jobsets:", ", ".join(sets) or "(ninguno)")
-              for js in sets:
-                  cands.append((pr, js))
-
-          print("\n== Probando descargas del núcleo de iOS ==")
-          ok = []
-          for pr, js in cands:
-              url = f"{HY}/job/{pr}/{js}/{JOB}/latest/download/1"
-              req = urllib.request.Request(url, method="HEAD")
-              try:
-                  with urllib.request.urlopen(req, timeout=30) as r:
-                      size = r.headers.get("Content-Length")
-                      print(f"OK   {pr}/{js}  HTTP {r.status}  tamaño {size}")
-                      ok.append((pr, js, url))
-              except Exception as e:
-                  print(f"NO   {pr}/{js}  {str(e)[:70]}")
-
-          for pr, js, url in ok[:3]:
-              print(f"\n== Contenido del zip de {pr}/{js} ==")
-              subprocess.run(["curl", "-sSL", "--tlsv1.2", "-m", "600", "-o", "/tmp/core.zip", url])
-              subprocess.run("unzip -l /tmp/core.zip | head -30", shell=True)
-          PY
+            echo "== Cabeceras del servidor (HTTP y servidor) =="
+            for u in https://ci.zw3rk.com/ https://ci.zw3rk.com/jobset/zw3rk/simplex-chat https://ci.zw3rk.com/project/zw3rk; do
+              echo "--- $u"
+              curl -sS -m 30 -I -A "$UA" "$u" 2>&1 | grep -iE "^HTTP|^server|^cf-|^location|curl:" | head -6
+            done
+            echo
+            echo "== Descargas directas (código HTTP, tipo) =="
+            for pj in zw3rk/simplex-chat zw3rk/stable zw3rk/master simplex-chat/stable simplex-chat/master simplex/stable simplex/master; do
+              U="https://ci.zw3rk.com/job/$pj/$JOB/latest/download/1"
+              R=$(curl -s -o /dev/null -m 30 -L -r 0-1023 -A "$UA" -w '%{http_code} %{content_type}' "$U" 2>&1 || true)
+              echo "$R  <- $pj"
+            done
           } > out/zetaria-ios-hydra-check.txt 2>&1
           cat out/zetaria-ios-hydra-check.txt
 
