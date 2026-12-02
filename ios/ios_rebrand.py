@@ -39,7 +39,7 @@ ID_RE = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(OLD_ID) + r"(?![A-Za-z0-9_]
 CONFIG_SUFFIXES = {".pbxproj", ".entitlements", ".plist", ".xcconfig"}
 SKIP_DIRS = {".git", "build", "DerivedData", "Pods", "node_modules"}
 
-report = {"ids": {}, "swift_ids": {}, "display_name": {}, "icons": [], "team": {}, "team_left": {}, "warnings": []}
+report = {"ids": {}, "swift_ids": {}, "display_name": {}, "main_name": {}, "icons": [], "team": {}, "team_left": {}, "warnings": []}
 
 
 def walk(root: Path):
@@ -119,6 +119,35 @@ def step_display_name(root: Path):
         if changed:
             p.write_text(new, encoding="utf-8")
             report["display_name"][rel(p, root)] = changed
+
+
+MAIN_SKIP = ("xcloc", ".bundle", "Pods", "DerivedData")
+PLIST_OPEN_RE = re.compile(r"(<plist[^>]*>\s*<dict>)")
+
+
+def step_main_display_name(root: Path):
+    """La app principal no define CFBundleDisplayName (solo CFBundleName=$(PRODUCT_NAME)=SimpleX),
+    así que en la pantalla de inicio seguiría llamándose SimpleX. Se añade la clave al Info.plist
+    de la app principal (no de las extensiones: esas llevan la clave NSExtension)."""
+    for p in walk(root):
+        if p.name != "Info.plist" and not p.name.endswith("Info.plist"):
+            continue
+        if any(x in str(p) for x in MAIN_SKIP):
+            continue
+        text = read(p)
+        if text is None or "<plist" not in text or "NSExtension" in text:
+            continue
+        is_main = "--iOS--" in p.name or "CFBundleURLTypes" in text
+        if not is_main:
+            continue
+        if "CFBundleDisplayName" in text:
+            report["main_name"][rel(p, root)] = 0   # ya definido (lo trata step_display_name)
+            continue
+        new, n = PLIST_OPEN_RE.subn(
+            r"\1\n\t<key>CFBundleDisplayName</key>\n\t<string>" + APP_NAME + "</string>", text, count=1)
+        if n:
+            p.write_text(new, encoding="utf-8")
+            report["main_name"][rel(p, root)] = 1
 
 
 # ---------------------------------------------------------------- 3. íconos
@@ -207,6 +236,7 @@ def main():
 
     step_bundle_ids(root)
     step_display_name(root)
+    step_main_display_name(root)
     step_icons(root, icon)
     step_team(root)
     left = residual(root)
@@ -218,6 +248,8 @@ def main():
     lines += [f"   {k}: {v}" for k, v in sorted(report["swift_ids"].items())]
     lines.append(f"Nombre visible -> {APP_NAME}: {sum(report['display_name'].values())} cambios en {len(report['display_name'])} archivos")
     lines += [f"   {k}: {v}" for k, v in sorted(report["display_name"].items())]
+    lines.append(f"Nombre visible de la app principal: {sum(report['main_name'].values())} cambios en {len(report['main_name'])} archivos")
+    lines += [f"   {k}: {v}" for k, v in sorted(report["main_name"].items())]
     lines.append(f"Íconos regenerados: {len(report['icons'])}")
     lines += [f"   {i}" for i in report["icons"]]
     if report["team"]:
@@ -235,6 +267,8 @@ def main():
     critical = []
     if not report["ids"]:
         critical.append("no se cambió ningún bundle id (¿cambió la estructura del proyecto?)")
+    if not report["main_name"]:
+        critical.append("no se encontró el Info.plist de la app principal para ponerle el nombre Zetaria")
     if not report["display_name"]:
         critical.append("no se encontró CFBundleDisplayName para renombrar")
     if not report["icons"]:

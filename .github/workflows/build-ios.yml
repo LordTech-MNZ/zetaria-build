@@ -214,20 +214,29 @@ jobs:
           ls -la out
 
       - name: Variante pseudo-firmada con entitlements (opcional, para probar)
-        # Sin firma, la app pierde sus entitlements (grupo de datos, llavero) y puede cerrarse al abrir.
-        # Esto incrusta los entitlements con ldid; los instaladores como Sideloadly/AltStore la vuelven a firmar.
+        # Sin firma Xcode no genera los entitlements (grupo de datos, llavero), y la app los necesita.
+        # Aquí se toman de los .entitlements del código fuente y se incrustan con ldid.
+        # $(AppIdentifierPrefix) se sustituye por el mismo Team ID que quedó en el código (KeyChain.swift).
         continue-on-error: true
         shell: bash
+        env:
+          ZETARIA_APPLE_TEAM: ${{ vars.ZETARIA_APPLE_TEAM }}
         run: |
           brew install ldid
+          PREFIX="${ZETARIA_APPLE_TEAM:-5NN7GUYB6T}."
           APP=$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -1)
           rm -rf ipa2 && mkdir -p ipa2/Payload && cp -R "$APP" ipa2/Payload/
+          mkdir -p out
           for B in ipa2/Payload/*.app ipa2/Payload/*.app/PlugIns/*.appex; do
             NAME=$(basename "$B")
-            X=$(find "$RUNNER_TEMP/dd/Build/Intermediates.noindex" -name "${NAME}.xcent" | head -1)
             EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$B/Info.plist")
-            if [ -n "$X" ]; then ldid -S"$X" "$B/$EXE" && echo "pseudo-firmado: $NAME"; else echo "sin .xcent para: $NAME"; fi
-          done
+            E=$(find src/apps/ios -maxdepth 2 \( -name "$EXE.entitlements" -o -name "$EXE (iOS).entitlements" \) | head -1)
+            if [ -z "$E" ]; then echo "SIN archivo .entitlements para: $NAME ($EXE)"; continue; fi
+            perl -pe 's/\$\(AppIdentifierPrefix\)/'"$PREFIX"'/g' "$E" > "$RUNNER_TEMP/ent.plist"
+            ldid -S"$RUNNER_TEMP/ent.plist" "$B/$EXE"
+            echo "== $NAME: entitlements incrustados (de $E) =="
+            ldid -e "$B/$EXE" | grep -A3 -E "application-groups|keychain-access-groups" | head -12
+          done 2>&1 | tee out/pseudofirma.log
           (cd ipa2 && zip -qry ../out/Zetaria-pseudofirmado.ipa Payload)
 
       - uses: actions/upload-artifact@v4
