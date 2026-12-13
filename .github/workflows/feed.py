@@ -11,7 +11,7 @@
 - La lista de chats se ordena por el último mensaje real, no por la actividad del feed.
 - Comentarios con foto de perfil, respuestas a comentarios, e imágenes o videos adjuntos; se ve quién reaccionó.
 - A un contacto nuevo se le reenvían tus publicaciones anteriores (con sus comentarios y reacciones); las
-  primeras 20 solas, y el botón «Actualizar» del Feed envía todas las que le falten (sin tope).
+  primeras 20 si se comparte con contactos. «Actualizar» solo lee el Feed.
 - Editar publicaciones y comentarios propios (lápiz): texto y también imagen, video o audio (cambiar o quitar;
   las encuestas no se editan). Se ve «editado» y se puede abrir el original.
 - Compartir una publicación (📤): en tu propio Feed o hacia otra app del teléfono, con su imagen, video o audio.
@@ -109,21 +109,25 @@ add_import(p, IMP_FN + "*")
 p = load(f"{K}/views/chatlist/ChatPreviewView.kt")
 once(p,
      "  defaultClickAction: () -> Unit\n) {\n  val cInfo = chat.chatInfo\n",
-     "  defaultClickAction: () -> Unit\n) {\n  val chat = zetariaPreviewChat(chat)\n  val cInfo = chat.chatInfo\n",
+     "  defaultClickAction: () -> Unit\n) {\n  val hadFeedPreview = chat.chatItems.lastOrNull()?.let { zetariaIsFeedItem(it) } == true\n  val chat = zetariaPreviewChat(chat)\n  val cInfo = chat.chatInfo\n",
      "inicio de ChatPreviewView")
 add_import(p, IMP_FN + "*")
+
+once(p, "          ChatListTimestampView(ts)",
+     "          if (!hadFeedPreview || chat.chatItems.isNotEmpty()) ChatListTimestampView(ts)",
+     "sin hora de entrega del Feed en la lista")
 
 # 2b) Los mensajes del feed no entran al modelo de la lista (ni suben el chat, ni cuentan como sin leer)
 p = load(f"{K}/model/ChatModel.kt")
 once(p,
      "    suspend fun addChatItem(rhId: Long?, chatInfo: ChatInfo, cItem: ChatItem) {\n",
      "    suspend fun addChatItem(rhId: Long?, chatInfo: ChatInfo, cItem: ChatItem) {\n"
-     "      if (chatInfo is ChatInfo.Direct && zetariaIsFeedItem(cItem)) return\n",
+     "      if (zetariaIsFeedItem(cItem)) return\n",
      "addChatItem")
 once(p,
      "    suspend fun upsertChatItem(rhId: Long?, cInfo: ChatInfo, cItem: ChatItem): Boolean {\n",
      "    suspend fun upsertChatItem(rhId: Long?, cInfo: ChatInfo, cItem: ChatItem): Boolean {\n"
-     "      if (cInfo is ChatInfo.Direct && zetariaIsFeedItem(cItem)) return false\n",
+     "      if (zetariaIsFeedItem(cItem)) return false\n",
      "upsertChatItem")
 once(p,
      "    fun updateChats(newChats: List<Chat>, keepingChatId: String? = null) {\n",
@@ -158,6 +162,41 @@ once(p,
      "dibujo de cada mensaje en ChatView")
 add_import(p, IMP_FN + "*")
 
+# Conservar los índices del núcleo para la paginación y calcular vecinos solo entre mensajes visibles.
+once(p, "      val item = listItem.item", """      val item = listItem.item
+      if (zetariaIsFeedItem(item)) return@itemsIndexed
+      fun visibleNeighbor(step: Int): ChatItem? {
+        var i = index + step
+        while (i in mergedItemsValue.items.indices) {
+          val row = mergedItemsValue.items[i]
+          val candidate = if (step < 0) row.oldest().item else row.newest().item
+          if (!zetariaIsFeedItem(candidate)) return candidate
+          i += step
+        }
+        return null
+      }
+      val newer = visibleNeighbor(-1)
+      val older = visibleNeighbor(1)""", "vecinos visibles del historial")
+once(p, "val prevItem = listItem.prevItem", "val prevItem = newer", "fecha tras el encabezado")
+once(p, "val prev = listItem.prevItem", "val prev = newer", "fecha entre mensajes reales")
+once(p, "val isLastItem = index == mergedItemsValue.items.lastIndex", "val isLastItem = older == null", "primera fila visible")
+once(p, "val last = if (isLastItem) reversedChatItems.value.lastOrNull() else null",
+     "val last = if (isLastItem) merged.oldest().item else null", "fecha inicial")
+once(p, "shouldShowAvatar(item, merged.oldest().nextItem)", "shouldShowAvatar(item, older)", "avatar de grupo")
+once(p, "|| isLastItem) null else listItem.nextItem", "|| isLastItem) null else older", "espacio entre mensajes")
+once(p, "ChatViewListItem(index == 0, rememberUpdatedState(range)", "ChatViewListItem(newer == null, rememberUpdatedState(range)", "última burbuja visible")
+once(p, "val itemTs = lastVisibleChatItem?.meta?.itemTs",
+     "val itemTs = lastVisibleChatItem?.takeUnless { zetariaIsFeedItem(it) }?.meta?.itemTs", "fecha flotante")
+
+p = load(f"{K}/views/chat/group/GroupChatInfoView.kt")
+anchor = "          if (activeSortedMembers.filter { it.memberCurrent }.size <= SMALL_GROUPS_RCPS_MEM_LIMIT) {"
+once(p, anchor, "          ZetariaGroupFeedOption(chat, currentUser.userId)\n" + anchor, "audiencia personal del Feed")
+
+add_import(p, IMP_FN + "ZetariaGroupFeedOption")
+
+p = load("android/src/main/AndroidManifest.xml", mp)
+once(p, 'android:configChanges="uiMode"', 'android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout"', "mantener el reproductor al girar")
+
 # 4) Sin notificaciones por mensajes del feed
 p = load(f"{K}/platform/NtfManager.kt")
 once(p,
@@ -189,6 +228,11 @@ once(p,
 add_import(p, IMP_FN + "zetariaFeedOnNewItem")
 add_import(p, IMP_FN + "zetariaFeedOnContactReady")
 add_import(p, IMP_FN + "zetariaFeedOnFileComplete")
+
+once(p, "          } else if (cItem.isRcvNew && cInfo.ntfsEnabled(cItem)) {",
+     "          } else if (!zetariaIsFeedItem(cItem) && cItem.isRcvNew && cInfo.ntfsEnabled(cItem)) {",
+     "contador de perfiles inactivos")
+add_import(p, IMP_FN + "zetariaIsFeedItem")
 
 # 6) Archivos nuevos (común, Android y, si existe, escritorio)
 d = f"{K}/views/chat/item"

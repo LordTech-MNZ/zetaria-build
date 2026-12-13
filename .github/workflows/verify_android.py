@@ -27,11 +27,16 @@ def verify(mp, feed):
     feed_file = common / "views/chat/item/ZetariaFeed.kt"
     if feed:
         check(feed_file, "fun zetariaIsFeedItem(", "fun ZetariaFeedScreen(")
-        check(common / "views/chat/ChatView.kt", "if (!zetariaIsFeedItem(cItem)) {")
+        check(common / "views/chat/ChatView.kt", "if (!zetariaIsFeedItem(cItem)) {",
+              "if (zetariaIsFeedItem(item)) return@itemsIndexed", "val prev = newer", "val isLastItem = older == null")
+        check(common / "views/chat/group/GroupChatInfoView.kt", "ZetariaGroupFeedOption(chat, currentUser.userId)")
+        check(feed_file, "zfOriginalTargets(p)", "zfRefresh() }", 'it.mine && !it.chatId.startsWith("#")',
+              "if (cInfo !is ChatInfo.Direct) return", "zfBuildScope", "zfAudience()")
+        check(android / "views/chat/item/ZetariaFeed.android.kt", "RESIZE_MODE_FIT")
         check(common / "views/chatlist/ChatPreviewView.kt", "val chat = zetariaPreviewChat(chat)")
         check(common / "model/ChatModel.kt",
-              "if (chatInfo is ChatInfo.Direct && zetariaIsFeedItem(cItem)) return",
-              "if (cInfo is ChatInfo.Direct && zetariaIsFeedItem(cItem)) return false",
+              "if (zetariaIsFeedItem(cItem)) return",
+              "if (zetariaIsFeedItem(cItem)) return false",
               "val newChats = zetariaOrderChats(newChats)")
         check(common / "model/SimpleXAPI.kt", "zetariaFeedOnNewItem(rhId, r.user, cInfo, cItem)")
         check(common / "platform/NtfManager.kt", "!zetariaIsFeedItem(cItem) &&")

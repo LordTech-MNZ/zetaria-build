@@ -106,3 +106,10 @@ actual suspend fun zetariaSaveFile(file: CIFile?, kind: Int, quiet: Boolean) {
   }
   if (!quiet) showToast(if (saved) "Guardado" else "No se pudo guardar")
 }
+
+@androidx.compose.runtime.Composable
+internal actual fun ZetariaFeedVideoSurface(player: VideoPlayer, onTap: () -> Unit) {
+  androidx.compose.foundation.layout.BoxWithConstraints {
+    PlayerView(player, maxWidth, onTap, {}, onTap)
+  }
+}

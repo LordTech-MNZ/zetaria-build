@@ -52,7 +52,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 // ---------------------------------------------------------------------------
 // Feed de publicaciones de Zetaria (texto, imágenes y videos).
-// Sin cambios de protocolo: todo viaja como mensajes normales entre contactos.
+// Los contactos usan mensajes directos. Cada grupo seleccionado recibe una copia independiente.
 //
 //   Publicación          "📰 ζ·<pid>"                                  autor -> todos sus contactos
 //   Comentario           "💬 ζ·<pid> <cid>"                            lector -> autor
@@ -133,6 +133,9 @@ expect suspend fun zetariaAudioDuration(file: CryptoFile): Int?
 
 /** Mueve la reproducción de un video a una posición (milisegundos). */
 expect fun zetariaVideoSeek(player: VideoPlayer, positionMs: Long)
+
+@Composable
+internal expect fun ZetariaFeedVideoSurface(player: VideoPlayer, onTap: () -> Unit)
 
 private enum class ZfKind { POST, COMMENT, CREL, REACT, RREL, DEL, EDIT }
 
@@ -326,12 +329,20 @@ private class ZfEvent(
 )
 
 private fun zfEventOf(rh: Long?, cInfo: ChatInfo, ci: ChatItem): ZfEvent? {
-  if (cInfo !is ChatInfo.Direct) return null
+  val member = (ci.chatDir as? CIDirection.GroupRcv)?.groupMember
+  val sender = when (cInfo) {
+    is ChatInfo.Direct -> cInfo.contact.contactId
+    is ChatInfo.Group -> {
+      if (cInfo.groupChatScope != null || cInfo.groupInfo.useRelays || cInfo.groupInfo.businessChat != null) return null
+      member?.groupMemberId ?: if (ci.chatDir.sent) cInfo.groupInfo.membership.groupMemberId else return null
+    }
+    else -> return null
+  }
   val h = zfHeadOf(ci) ?: return null
   val ts = if (h.origSec > 0L) h.origSec * 1000L else ci.meta.itemTs.toEpochMilliseconds()
   return ZfEvent(
     h.kind, h.pid, h.cid, h.key, h.name, h.emoji, h.body, h.reply, h.avatar, h.options,
-    rh, cInfo.id, cInfo.contact.contactId, cInfo.displayName, cInfo.image,
+    rh, cInfo.id, sender, member?.displayName ?: cInfo.displayName, if (member != null) member.image else cInfo.image,
     ci.chatDir.sent, ts, ci.meta.createdAt.toEpochMilliseconds(), ci.id, ci, h.dropMedia
   )
 }
@@ -470,10 +481,77 @@ private fun zfTargets(): List<Chat> = chatModel.chats.value.filter { c ->
 /** Chats directos de los que se leen publicaciones. Llamar desde el hilo principal. */
 private fun zfReadable(): List<Chat> = chatModel.chats.value.filter { c ->
   val ci = c.chatInfo
-  ci is ChatInfo.Direct && !ci.contact.chatDeleted
+  (ci is ChatInfo.Direct && !ci.contact.chatDeleted) ||
+    (c.remoteHostId == null && ci is ChatInfo.Group && ci.groupChatScope == null &&
+      !ci.groupInfo.useRelays && ci.groupInfo.businessChat == null && !ci.chatDeleted)
 }
 
-private fun zfChatById(id: String): Chat? = chatModel.chats.value.firstOrNull { it.id == id }
+private fun zfChatById(id: String): Chat? = chatModel.chats.value.firstOrNull { it.remoteHostId == null && it.id == id }
+
+// Una selección vacía significa contactos. Un grupo no disponible nunca cambia el destino a contactos.
+private fun zfGroupKey(uid: Long) = "zetaria_feed_groups_v1_$uid"
+private val zfAudienceVersion = mutableStateOf(0)
+private fun zfGroups(uid: Long): Set<String> =
+  settings.getString(zfGroupKey(uid), "").split(',').filter { it.startsWith("#") }.toSet()
+
+private fun zfSaveGroups(uid: Long, ids: Set<String>) {
+  settings.putString(zfGroupKey(uid), ids.sorted().joinToString(","))
+  zfAudienceVersion.value++
+}
+
+@Composable
+fun ZetariaGroupFeedOption(chat: Chat, uid: Long) {
+  val info = chat.chatInfo as? ChatInfo.Group ?: return
+  if (chat.remoteHostId != null || info.groupChatScope != null || info.groupInfo.useRelays || info.groupInfo.businessChat != null) return
+  val groups = remember(uid, zfAudienceVersion.value) { zfGroups(uid) }
+  val checked = chat.id in groups
+  val enabled = checked || info.sendMsgEnabled
+  fun setSharing(value: Boolean) {
+    if (uid != chatModel.currentUser.value?.userId) return
+    val current = zfGroups(uid)
+    zfSaveGroups(uid, if (value) current + chat.id else current - chat.id)
+  }
+  Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { setSharing(!checked) }
+    .padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.weight(1f)) {
+      Text("Compartir mi Feed con este grupo", fontWeight = FontWeight.Medium)
+      Text(when {
+        !enabled -> "Tu rol no permite publicar en el grupo."
+        checked -> "Todos los miembros recibirán tus próximas publicaciones. Los contactos quedan fuera mientras haya grupos activados."
+        else -> "Solo para publicaciones nuevas. Si no activas ningún grupo, publicarás para tus contactos."
+      }, fontSize = 13.sp, color = MaterialTheme.colors.secondary)
+    }
+    Spacer(Modifier.width(12.dp))
+    Switch(checked = checked, onCheckedChange = { setSharing(it) }, enabled = enabled)
+  }
+}
+
+private data class ZfAudience(val uid: Long, val groups: Set<String>, val chats: List<Chat>) {
+  val valid get() = chats.isNotEmpty() && (groups.isEmpty() || chats.size == groups.size)
+  val label get() = when {
+    groups.isEmpty() -> "Contactos (${chats.size}). Los contactos nuevos también podrán ver estas publicaciones."
+    !valid -> "Hay grupos sin permiso de envío o no disponibles. Revisa la selección antes de publicar."
+    else -> "Solo grupos: " + chats.joinToString { it.chatInfo.displayName }
+  }
+}
+
+@Composable
+private fun zfAudience(): ZfAudience {
+  val uid = chatModel.currentUser.value?.userId ?: -1L
+  val ids = remember(uid, zfAudienceVersion.value) { zfGroups(uid) }
+  val targets = if (ids.isEmpty()) zfTargets() else chatModel.chats.value.filter { c ->
+    val info = c.chatInfo
+    c.remoteHostId == null && c.id in ids && info is ChatInfo.Group && info.groupChatScope == null &&
+      !info.groupInfo.useRelays && info.groupInfo.businessChat == null && info.sendMsgEnabled
+  }.distinctBy { it.id }
+  return ZfAudience(uid, ids, targets)
+}
+
+// Las ediciones y la conversación permanecen en su ámbito original aunque cambie el interruptor.
+private fun zfOriginalTargets(p: ZfPost): List<Chat> =
+  if (p.chatId.startsWith("#")) listOfNotNull(zfChatById(p.chatId)?.takeIf { it.chatInfo.sendMsgEnabled })
+  else zfTargets()
+
 
 // ---------------------------------------------------------------------------
 // Construcción de las publicaciones a partir de los mensajes
@@ -594,8 +672,18 @@ private fun zfApplyCommentEdit(cm: ZfComment, e: ZfEvent) {
 }
 
 private fun zfBuildPosts(): List<ZfPost> {
-  val all = ArrayList<ZfEvent>()
-  for (m in zfEvents.values) all.addAll(m.values)
+  zfCheckUser()
+  val direct = ArrayList<ZfEvent>()
+  val result = ArrayList<ZfPost>()
+  for ((id, events) in zfEvents) {
+    if (id.startsWith("#")) result.addAll(zfBuildScope(events.values.sortedBy { it.itemId }, true))
+    else direct.addAll(events.values)
+  }
+  result.addAll(zfBuildScope(direct, false))
+  return result.sortedByDescending { it.tsMs }
+}
+
+private fun zfBuildScope(all: List<ZfEvent>, group: Boolean): List<ZfPost> {
   val me = chatModel.currentUser.value
   val myImage = me?.image
   val mineAcc = HashMap<String, ZfAcc>()   // pid -> publicación mía
@@ -604,7 +692,18 @@ private fun zfBuildPosts(): List<ZfPost> {
   val deletedTheirs = HashSet<String>()    // "pid|chat" de publicaciones eliminadas por su autor
   val delComments = ArrayList<ZfEvent>()   // eliminaciones de comentarios
   val edits = ArrayList<ZfEvent>()         // ediciones de publicaciones y comentarios
+  val authors = HashMap<String, ZfEvent>()
+  if (group) for (event in all) {
+    if (event.kind == ZfKind.POST) authors.getOrPut(event.pid) { event }
+  }
+  fun ownsPost(e: ZfEvent) = authors[e.pid]?.contactId == e.contactId
+  fun groupKey(e: ZfEvent) = when {
+    ownsPost(e) -> "a"
+    e.sent -> "me"
+    else -> "g" + e.contactId
+  }
   for (e in all) {
+    if (group && e.reply.isEmpty() && !ownsPost(e)) continue
     if (e.kind == ZfKind.DEL) {
       if (e.reply.isNotEmpty()) {
         delComments.add(e)
@@ -618,9 +717,9 @@ private fun zfBuildPosts(): List<ZfPost> {
     }
   }
   for (e in all) {
-    if (e.kind != ZfKind.POST) continue
+    if (e.kind != ZfKind.POST || (group && authors[e.pid] !== e)) continue
     if (e.sent) {
-      val a = mineAcc.getOrPut(e.pid) { ZfAcc(e.pid + "|me", e, true) }
+      val a = mineAcc.getOrPut(e.pid) { ZfAcc(e.pid + "|me" + (if (group) e.chatId else ""), e, true) }
       a.chats.add(e.chatId)
       if (e.tsMs < a.ev.tsMs) a.ev = e
     } else {
@@ -628,7 +727,19 @@ private fun zfBuildPosts(): List<ZfPost> {
       theirAcc.getOrPut(k) { ZfAcc(k, e, false) }
     }
   }
+  fun groupPost(e: ZfEvent) = mineAcc[e.pid] ?: theirAcc[e.pid + "|" + e.chatId]
   for (e in all) {
+    if (group) {
+      val a = groupPost(e) ?: continue
+      val name = if (e.sent) "Tú" else e.chatName
+      val avatar = if (e.sent) myImage else e.chatImage
+      when (e.kind) {
+        ZfKind.COMMENT, ZfKind.CREL -> zfAddComment(a, e, groupKey(e), name, avatar, e.sent)
+        ZfKind.REACT, ZfKind.RREL -> zfAddReact(a, e, groupKey(e), name, avatar)
+        else -> Unit
+      }
+      continue
+    }
     when (e.kind) {
       ZfKind.POST -> {}
       ZfKind.DEL -> {}
@@ -676,6 +787,11 @@ private fun zfBuildPosts(): List<ZfPost> {
     }
   }
   for (e in delComments) {
+    if (group) {
+      val a = groupPost(e) ?: continue
+      if (a.comments[e.reply]?.key == groupKey(e)) a.deletedComments.add(e.reply)
+      continue
+    }
     if (e.sent) {
       // yo eliminé un comentario (mío, o lo reenvié como autor tras validarlo)
       val a = mineAcc[e.pid] ?: theirAcc[e.pid + "|" + e.chatId]
@@ -698,6 +814,11 @@ private fun zfBuildPosts(): List<ZfPost> {
   // ediciones: de más vieja a más nueva, así gana la última
   edits.sortBy { it.tsMs }
   for (e in edits) {
+    if (group && e.reply.isNotEmpty()) {
+      val cm = groupPost(e)?.comments?.get(e.reply) ?: continue
+      if (cm.key == groupKey(e)) zfApplyCommentEdit(cm, e)
+      continue
+    }
     if (e.reply.isEmpty()) {
       // editar una publicación: solo la hace su autor
       val a = if (e.sent) mineAcc[e.pid] else theirAcc[e.pid + "|" + e.chatId]
@@ -740,7 +861,7 @@ private fun zfBuildPosts(): List<ZfPost> {
   }
   val res = ArrayList<ZfPost>()
   for (a in mineAcc.values + theirAcc.values) {
-    if (a.mine && (deletedMine.contains(a.ev.pid) || zfIsDeletedLocal(a.ev.pid))) continue
+    if (a.mine && (deletedMine.contains(a.ev.pid) || zfIsDeletedLocal(if (group) a.key else a.ev.pid))) continue
     if (!a.mine && deletedTheirs.contains(a.key)) continue
     val counts = HashMap<String, Int>()
     val reactors = ArrayList<ZfReactor>()
@@ -784,7 +905,8 @@ private fun zfBuildPosts(): List<ZfPost> {
         key = a.key,
         pid = a.ev.pid,
         mine = a.mine,
-        authorName = if (a.mine) "Tú" else a.ev.chatName,
+        authorName = (if (a.mine) "Tú" else a.ev.chatName) +
+          (if (group) " · " + (zfChatById(a.ev.chatId)?.chatInfo?.displayName ?: "Grupo") else ""),
         authorImage = if (a.mine) myImage else a.ev.chatImage,
         ci = a.ev.ci,
         rh = a.ev.rh,
@@ -817,10 +939,10 @@ private fun zfBuildPosts(): List<ZfPost> {
  * Lee mensajes de un chat directo sin avisos de error y solo si el chat está en marcha
  * (al iniciar o detener la app el núcleo no responde y apiGetChat mostraba «Fallo en la carga del chat»).
  */
-private suspend fun zfGetChatQuiet(rh: Long?, id: Long, pagination: ChatPagination, search: String): Pair<Chat, NavigationInfo>? {
+private suspend fun zfGetChatQuiet(rh: Long?, info: ChatInfo, pagination: ChatPagination, search: String): Pair<Chat, NavigationInfo>? {
   if (chatModel.chatRunning.value != true) return null
   return try {
-    val r = chatModel.controller.sendCmd(rh, CC.ApiGetChat(ChatType.Direct, id, null, null, pagination, search), log = false)
+    val r = chatModel.controller.sendCmd(rh, CC.ApiGetChat(info.chatType, info.apiId, null, null, pagination, search), log = false)
     if (r is API.Result && r.res is CR.ApiChat) {
       if (rh == null) r.res.chat to r.res.navInfo else r.res.chat.copy(remoteHostId = rh) to r.res.navInfo
     } else {
@@ -843,13 +965,14 @@ private suspend fun zfRefresh(): Boolean {
   withContext(Dispatchers.Main) { zfLoading.value = true }
   var complete = false
   try {
+    val uid = chatModel.currentUser.value?.userId ?: return false
     val chats = withContext(Dispatchers.Main) { zfReadable() }
     val allRead = coroutineScope {
       chats.map { c ->
         async {
           zfScanGate.acquire()
           try {
-            val res = zfGetChatQuiet(c.remoteHostId, c.chatInfo.apiId, ChatPagination.Last(100), ZF_TOK)
+            val res = zfGetChatQuiet(c.remoteHostId, c.chatInfo, ChatPagination.Last(100), ZF_TOK)
               ?: return@async false
             val chat = res.first
             val list = ArrayList<ZfEvent>()
@@ -857,7 +980,7 @@ private suspend fun zfRefresh(): Boolean {
               val e = zfEventOf(c.remoteHostId, chat.chatInfo, ci)
               if (e != null) list.add(e)
             }
-            withContext(Dispatchers.Main) { zfSetChat(chat.chatInfo.id, list) }
+            withContext(Dispatchers.Main) { if (chatModel.currentUser.value?.userId == uid) zfSetChat(chat.chatInfo.id, list) }
             true
           } finally {
             zfScanGate.release()
@@ -888,8 +1011,7 @@ private suspend fun zfRefreshNow(): Boolean {
 
 /**
  * Lee el feed y, si la lectura fue completa, reenvía publicaciones anteriores a contactos que no las tienen.
- * force = botón «Actualizar»: se revisa a todos los contactos y se les envían TODAS las publicaciones que les falten,
- * sin el tope de ZF_BACKFILL_POSTS que se usa en el envío automático.
+ * Solo al arrancar. El botón Actualizar llama directamente a zfRefresh y no reenvía nada.
  */
 private suspend fun zfRefreshAll(force: Boolean = false) {
   if (zfRefresh()) {
@@ -978,9 +1100,9 @@ private suspend fun zfPrepare(media: URI?, video: Boolean, caption: String, audi
 }
 
 /** Publica en el feed. Devuelve null si salió bien, o el motivo del error. */
-private suspend fun zfPublish(text: String, media: URI?, video: Boolean, audio: Boolean, options: List<String>): String? {
-  val targets = withContext(Dispatchers.Main) { zfTargets() }
-  if (targets.isEmpty()) return "Aún no tienes contactos conectados a quienes publicar."
+private suspend fun zfPublish(audience: ZfAudience, text: String, media: URI?, video: Boolean, audio: Boolean, options: List<String>): String? {
+  if (!audience.valid || chatModel.currentUser.value?.userId != audience.uid) return "Revisa los destinatarios del Feed."
+  val targets = audience.chats
   val lines = ArrayList<String>()
   val pidNew = zfNewId(10)
   lines.add(ZF_POST + pidNew)
@@ -992,11 +1114,13 @@ private suspend fun zfPublish(text: String, media: URI?, video: Boolean, audio: 
   val mc = out.mc ?: return "No se pudo preparar la publicación."
   var ok = 0
   for (c in targets) {
+    if (chatModel.currentUser.value?.userId != audience.uid) break
     if (zfSendOne(c, mc, out.file)) {
       ok++
       withContext(Dispatchers.Main) { zfMarkSent(c, pidNew) }
     }
   }
+  if (ok in 1 until targets.size) return "Se envió a $ok de ${targets.size} destinos. Revisa el Feed antes de repetir."
   return if (ok == 0) "No se pudo enviar la publicación." else null
 }
 
@@ -1021,7 +1145,7 @@ private suspend fun zfComment(p: ZfPost, text: String, media: URI?, video: Boole
     val c = withContext(Dispatchers.Main) { zfChatById(p.chatId) } ?: return "No se encontró el chat del autor."
     return if (zfSendOne(c, mc, out.file)) null else "No se pudo enviar el comentario."
   }
-  val targets = withContext(Dispatchers.Main) { zfTargets() }
+  val targets = withContext(Dispatchers.Main) { zfOriginalTargets(p) }
   var ok = false
   for (c in targets) {
     if (zfSendOne(c, mc, out.file)) ok = true
@@ -1036,7 +1160,7 @@ private suspend fun zfReact(p: ZfPost, emoji: String, target: String?): Boolean 
     val c = withContext(Dispatchers.Main) { zfChatById(p.chatId) } ?: return false
     return zfSendOne(c, MsgContent.MCText(ZF_REACT + p.pid + " " + emoji + metaLine), null)
   }
-  val targets = withContext(Dispatchers.Main) { zfTargets() }
+  val targets = withContext(Dispatchers.Main) { zfOriginalTargets(p) }
   val msg = ZF_RREL + p.pid + " a " + emoji + " " + zfMyName() + metaLine
   var ok = false
   for (c in targets) {
@@ -1048,11 +1172,16 @@ private suspend fun zfReact(p: ZfPost, emoji: String, target: String?): Boolean 
 /** Elimina una publicación mía: desaparece de mi feed y del de mis contactos. */
 private suspend fun zfDeletePost(p: ZfPost): Boolean {
   if (!p.mine) return false
+  val targets = withContext(Dispatchers.Main) { zfOriginalTargets(p) }
+  if (p.chatId.startsWith("#")) {
+    val group = targets.singleOrNull() ?: return false
+    if (!zfSendOne(group, MsgContent.MCText(ZF_DEL + p.pid), null)) return false
+  }
   withContext(Dispatchers.Main) {
-    zfMarkDeletedLocal(p.pid)
+    zfMarkDeletedLocal(if (p.chatId.startsWith("#")) p.key else p.pid)
     zfBump()
   }
-  val targets = withContext(Dispatchers.Main) { zfTargets() }
+  if (p.chatId.startsWith("#")) return true
   for (c in targets) {
     zfSendOne(c, MsgContent.MCText(ZF_DEL + p.pid), null)
   }
@@ -1066,7 +1195,7 @@ private suspend fun zfDeleteComment(p: ZfPost, cm: ZfComment): Boolean {
     val c = withContext(Dispatchers.Main) { zfChatById(p.chatId) } ?: return false
     return zfSendOne(c, MsgContent.MCText(msg), null)
   }
-  val targets = withContext(Dispatchers.Main) { zfTargets() }
+  val targets = withContext(Dispatchers.Main) { zfOriginalTargets(p) }
   var ok = false
   for (c in targets) {
     if (zfSendOne(c, MsgContent.MCText(msg), null)) ok = true
@@ -1086,8 +1215,8 @@ private suspend fun zfEditPost(p: ZfPost, inp: ZfEditInput): String? {
   val newHasMedia = inp.uri != null || (!inp.remove && hadMedia)
   if (t.isEmpty() && !newHasMedia) return "La publicación no puede quedar vacía."
   if (t == p.text && inp.uri == null && !(inp.remove && hadMedia)) return null
-  val targets = withContext(Dispatchers.Main) { zfTargets() }
-  if (targets.isEmpty()) return "Aún no tienes contactos conectados."
+  val targets = withContext(Dispatchers.Main) { zfOriginalTargets(p) }
+  if (targets.isEmpty()) return "El destino original no está disponible."
   val lines = ArrayList<String>()
   lines.add(ZF_EDIT + p.pid)
   if (inp.uri == null && inp.remove && hadMedia) lines.add(ZF_META_DROP + "1")
@@ -1123,7 +1252,7 @@ private suspend fun zfEditComment(p: ZfPost, cm: ZfComment, inp: ZfEditInput): S
     val c = withContext(Dispatchers.Main) { zfChatById(p.chatId) } ?: return "No se encontró el chat del autor."
     return if (zfSendOne(c, mc, out.file)) null else "No se pudo enviar la edición."
   }
-  val targets = withContext(Dispatchers.Main) { zfTargets() }
+  val targets = withContext(Dispatchers.Main) { zfOriginalTargets(p) }
   var ok = false
   for (c in targets) {
     if (zfSendOne(c, mc, out.file)) ok = true
@@ -1132,9 +1261,9 @@ private suspend fun zfEditComment(p: ZfPost, cm: ZfComment, inp: ZfEditInput): S
 }
 
 /** Vuelve a publicar en MI feed una publicación (mía o ajena), con una nota de quién es el autor original. */
-private suspend fun zfShareToFeed(p: ZfPost, note: String): String? {
-  val targets = withContext(Dispatchers.Main) { zfTargets() }
-  if (targets.isEmpty()) return "Aún no tienes contactos conectados a quienes compartir."
+private suspend fun zfShareToFeed(audience: ZfAudience, p: ZfPost, note: String): String? {
+  if (!audience.valid || chatModel.currentUser.value?.userId != audience.uid) return "Revisa los destinatarios del Feed."
+  val targets = audience.chats
   val lines = ArrayList<String>()
   val pidNew = zfNewId(10)
   lines.add(ZF_POST + pidNew)
@@ -1150,11 +1279,13 @@ private suspend fun zfShareToFeed(p: ZfPost, note: String): String? {
   val mc = zfMakeContent(if (src != null) mci?.content?.msgContent else null, lines.joinToString("\n"))
   var ok = 0
   for (c in targets) {
+    if (chatModel.currentUser.value?.userId != audience.uid) break
     if (zfSendOne(c, mc, src)) {
       ok++
       withContext(Dispatchers.Main) { zfMarkSent(c, pidNew) }
     }
   }
+  if (ok in 1 until targets.size) return "Se envió a $ok de ${targets.size} destinos. Revisa el Feed antes de repetir."
   return if (ok == 0) "No se pudo compartir la publicación." else null
 }
 
@@ -1189,7 +1320,7 @@ private suspend fun zfHandleIncoming(rhId: Long?, user: UserLike, cInfo: ChatInf
     zfPut(ev)
     zfBump()
   }
-  if (ev.sent) return
+  if (ev.sent || cInfo !is ChatInfo.Direct) return
   if (ev.kind != ZfKind.COMMENT && ev.kind != ZfKind.REACT && !((ev.kind == ZfKind.DEL || ev.kind == ZfKind.EDIT) && ev.reply.isNotEmpty())) return
   if (ev.kind == ZfKind.COMMENT || ev.kind == ZfKind.EDIT) {
     val f = ci.file
@@ -1204,7 +1335,8 @@ private suspend fun zfHandleIncoming(rhId: Long?, user: UserLike, cInfo: ChatInf
 
 /** Reenvía al resto de mis contactos un comentario o reacción que me llegó, si la publicación es mía. */
 private suspend fun zfRelayFromContact(rhId: Long?, cInfo: ChatInfo, ev: ZfEvent) {
-  val r = zfGetChatQuiet(rhId, cInfo.apiId, ChatPagination.Last(300), ev.pid) ?: return
+  if (cInfo !is ChatInfo.Direct) return
+  val r = zfGetChatQuiet(rhId, cInfo, ChatPagination.Last(300), ev.pid) ?: return
   var mineHere = false
   var commentFromHim = false
   for (x in r.first.chatItems) {
@@ -1342,10 +1474,10 @@ private fun zfChatHasMyPost(chatId: String, pid: String): Boolean {
 /**
  * Envía a un contacto las publicaciones mías que no tiene. wait = esperar a que el chat esté listo
  * (aviso de conexión). refreshed = el almacén ya se acaba de leer completo.
- * force = ignora la marca de «ya enviado» y el tope de publicaciones (botón «Actualizar»).
+ * Nunca se copian publicaciones de grupos a contactos nuevos.
  */
 private suspend fun zfBackfillContact(user: UserLike, contactId: Long, wait: Boolean, refreshed: Boolean, force: Boolean = false): Boolean {
-  if (!zfIsActiveUser(user)) return false
+  if (!zfIsActiveUser(user) || zfGroups(user.userId).isNotEmpty()) return false
   val flag = zfBfKey(user.userId, contactId)
   if (!force && zfFlag(flag)) return true
   if (!zfBackfilling.add(contactId)) return false
@@ -1362,7 +1494,7 @@ private suspend fun zfBackfillContact(user: UserLike, contactId: Long, wait: Boo
     if (!refreshed && !zfRefreshNow()) return false
     val missing = withContext(Dispatchers.Main) {
       val list = zfBuildPosts()
-        .filter { it.mine && !zfChatHasMyPost(chat.id, it.pid) }
+        .filter { it.mine && !it.chatId.startsWith("#") && !zfChatHasMyPost(chat.id, it.pid) }
         .sortedByDescending { it.tsMs }
       (if (force) list else list.take(ZF_BACKFILL_POSTS)).reversed()
     }
@@ -1370,6 +1502,7 @@ private suspend fun zfBackfillContact(user: UserLike, contactId: Long, wait: Boo
     val maxItems = if (force) Int.MAX_VALUE else ZF_BACKFILL_ITEMS
     var allOk = true
     for (p in missing) {
+      if (!zfIsActiveUser(user) || zfGroups(user.userId).isNotEmpty()) return false
       if (zfSendPostCopy(chat, p)) {
         withContext(Dispatchers.Main) { zfMarkSent(chat, p.pid) }
       } else {
@@ -1496,16 +1629,24 @@ private val zfResolving: MutableSet<String> = ConcurrentHashMap.newKeySet<String
 
 /** Último mensaje de la fila si es del feed (solo chats directos), si no null. */
 private fun zfFeedLast(chat: Chat): ChatItem? {
-  if (chat.chatInfo !is ChatInfo.Direct) return null
+  if (chat.chatInfo !is ChatInfo.Direct && chat.chatInfo !is ChatInfo.Group) return null
   val last = chat.chatItems.lastOrNull() ?: return null
   return if (zetariaIsFeedItem(last)) last else null
 }
 
 /** Último mensaje real del chat. Lanza una excepción si no se pudo leer (para no guardar un resultado falso). */
 private suspend fun zfLastRealItem(chat: Chat): ChatItem? {
-  val res = zfGetChatQuiet(chat.remoteHostId, chat.chatInfo.apiId, ChatPagination.Last(100), "")
-    ?: throw IllegalStateException("chat not readable")
-  return res.first.chatItems.lastOrNull { !zetariaIsFeedItem(it) }
+  var page: ChatPagination = ChatPagination.Last(100)
+  var cursor: Long? = null
+  while (true) {
+    val batch = zfGetChatQuiet(chat.remoteHostId, chat.chatInfo, page, "")?.first?.chatItems
+      ?: throw IllegalStateException("chat not readable")
+    batch.lastOrNull { !zetariaIsFeedItem(it) }?.let { return it }
+    val oldest = batch.firstOrNull()?.id ?: return null
+    if (batch.size < 100 || oldest == cursor) return null
+    cursor = oldest
+    page = ChatPagination.Before(oldest, 100)
+  }
 }
 
 /**
@@ -1688,7 +1829,9 @@ fun ZetariaFeedScreen() {
   val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
   val bottomPad = if (oneHandUI.value) navBottom + AppBarHeight * fontSizeSqrtMultiplier else navBottom
   val version = zfVersion.value
-  val posts = remember(version) { zfBuildPosts() }
+  val userId = chatModel.currentUser.value?.userId
+  val posts = remember(version, userId) { zfBuildPosts() }
+  val audience = zfAudience()
   val loading = zfLoading.value
   val sending = zfSending.value
   val secondary = MaterialTheme.colors.secondary
@@ -1696,9 +1839,9 @@ fun ZetariaFeedScreen() {
   var showPublish by remember { mutableStateOf(false) }
   val scope = rememberCoroutineScope()
 
-  LaunchedEffect(Unit) {
+  LaunchedEffect(userId) {
     zfAutoDlMode()
-    withContext(Dispatchers.IO) { zfRefreshAll() }
+    withContext(Dispatchers.IO) { zfRefresh() }
   }
   // mientras el feed está abierto, todo lo que llega cuenta como visto
   LaunchedEffect(version) { zfSetSeen(zfNewestOthersMs()) }
@@ -1734,9 +1877,17 @@ fun ZetariaFeedScreen() {
           fontSize = 13.sp,
           color = primary,
           modifier = Modifier
-            .clickable(enabled = !loading && !sending) { scope.launch(Dispatchers.IO) { zfRefreshAll(true) } }
+            .clickable(enabled = !loading && !sending) { scope.launch(Dispatchers.IO) { zfRefresh() } }
             .padding(8.dp)
         )
+      }
+    }
+    if (audience.groups.isNotEmpty()) {
+      item(key = "audience") {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+          Text(audience.label, color = primary, fontSize = 13.sp)
+          TextButton(onClick = { zfSaveGroups(audience.uid, emptySet()) }) { Text("Volver a compartir con contactos") }
+        }
       }
     }
     item(key = "autodl") {
@@ -1816,22 +1967,14 @@ private fun ZfFullscreenVideo(
     properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)
   ) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-      val aspect = if (preview.height > 0) preview.width.toFloat() / preview.height.toFloat() else 1.7778f
-      val w = minOf(maxWidth, maxHeight * aspect)
-      Box(Modifier.align(Alignment.Center).width(w)) {
-        PlayerView(
-          player,
-          w,
-          onClick = {
-            play()
-            controlsVisible = true
-          },
-          onLongClick = {},
-          stop = { controlsVisible = !controlsVisible }
-        )
-        if (!playing.value || progress.value == 0L) {
-          Image(preview, null, Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+      ZetariaFeedVideoSurface(player) {
+        if (playing.value) controlsVisible = !controlsVisible else {
+          play()
+          controlsVisible = true
         }
+      }
+      if (!playing.value || progress.value == 0L) {
+        Image(preview, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
       }
       if (!playing.value || controlsVisible) {
         Row(
@@ -1912,7 +2055,7 @@ private fun ZfVideoPlayer(file: CIFile, preview: ImageBitmap, durationMs: Long, 
     uri = res
     failed = res == null
   }
-  val width = minOf(LocalWindowWidth() - 48.dp, maxWidth)
+  val width = maxWidth
   val u = uri
   if (u == null) {
     Box(Modifier.width(width).clip(RoundedCornerShape(10.dp)).clickable(enabled = failed) {
@@ -2146,7 +2289,7 @@ private fun zfChatOfItem(itemId: Long): Chat? {
 
 private suspend fun zfFetchItem(itemId: Long): Pair<Chat, ChatItem>? {
   val c = withContext(Dispatchers.Main) { zfChatOfItem(itemId) } ?: return null
-  val res = zfGetChatQuiet(c.remoteHostId, c.chatInfo.apiId, ChatPagination.Around(itemId, 3), "") ?: return null
+  val res = zfGetChatQuiet(c.remoteHostId, c.chatInfo, ChatPagination.Around(itemId, 3), "") ?: return null
   val item = res.first.chatItems.firstOrNull { it.id == itemId } ?: return null
   return Pair(res.first, item)
 }
@@ -3367,7 +3510,7 @@ private fun ZfShareDialog(p: ZfPost, onDismiss: () -> Unit) {
   val clipboard = LocalClipboardManager.current
   val primary = MaterialTheme.colors.primary
   val secondary = MaterialTheme.colors.secondary
-  val targetCount = remember { zfTargets().size }
+  val audience = zfAudience()
   Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colors.background) {
       Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
@@ -3398,7 +3541,7 @@ private fun ZfShareDialog(p: ZfPost, onDismiss: () -> Unit) {
               withLongRunningApi {
                 var res: String? = "No se pudo compartir."
                 try {
-                  res = zfShareToFeed(p, n)
+                  res = zfShareToFeed(audience, p, n)
                 } catch (e: Exception) {
                   Log.e(TAG, "zetaria feed share: " + e.stackTraceToString())
                 } finally {
@@ -3417,7 +3560,7 @@ private fun ZfShareDialog(p: ZfPost, onDismiss: () -> Unit) {
             .padding(vertical = 12.dp)
         )
         Text(
-          "Se publicará con tu nombre a " + targetCount + (if (targetCount == 1) " contacto." else " contactos."),
+          "Se publicará con tu nombre. " + audience.label,
           fontSize = 12.sp,
           color = secondary
         )
@@ -3667,7 +3810,7 @@ private fun ZfPostCard(p: ZfPost) {
   if (showDelete) {
     ZfDeleteDialog(
       title = "Eliminar publicación",
-      message = "Dejará de verse en tu Feed y en el de tus contactos.",
+      message = "Dejará de verse en tu Feed y en el de quienes la recibieron.",
       busy = deleting,
       onConfirm = {
         deleting = true
@@ -3716,7 +3859,7 @@ private fun ZfPublishDialog(onDismiss: () -> Unit) {
   var error by remember { mutableStateOf<String?>(null) }
   var pollOn by remember { mutableStateOf(false) }
   val opts = remember { mutableStateListOf("", "") }
-  val targetCount = remember { zfTargets().size }
+  val audience = zfAudience()
   val picked = remember { ZfPicked() }
   val pickers = rememberZfPickers(picked)
   val primary = MaterialTheme.colors.primary
@@ -3728,7 +3871,7 @@ private fun ZfPublishDialog(onDismiss: () -> Unit) {
         Text("Nueva publicación", fontSize = 18.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))
         Text(
-          "Se enviará a " + targetCount + (if (targetCount == 1) " contacto." else " contactos.") + " Quien agregues después también la verá.",
+          audience.label,
           fontSize = 12.sp,
           color = secondary
         )
@@ -3802,7 +3945,7 @@ private fun ZfPublishDialog(onDismiss: () -> Unit) {
               withLongRunningApi {
                 var res: String? = "No se pudo publicar."
                 try {
-                  res = zfPublish(t, u, v, a, options)
+                  res = zfPublish(audience, t, u, v, a, options)
                 } catch (e: Exception) {
                   Log.e(TAG, "zetaria feed publish: " + e.stackTraceToString())
                 } finally {

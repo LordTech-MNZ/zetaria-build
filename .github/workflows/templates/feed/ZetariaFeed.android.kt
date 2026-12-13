@@ -1,5 +1,13 @@
 package chat.simplex.common.views.chat.item
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
+import com.google.android.exoplayer2.ui.AspectRatioFrameLayout
+import com.google.android.exoplayer2.ui.StyledPlayerView
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
@@ -311,5 +319,25 @@ actual suspend fun zetariaSaveFile(file: CIFile?, kind: Int, quiet: Boolean) {
     withContext(Dispatchers.Main) {
       showToast(if (saved) (if (kind == 3) "Guardado en Música/Zetaria Feed" else "Guardado en Descargas/Zetaria Feed") else "No se pudo guardar")
     }
+  }
+}
+
+/** ExoPlayer ajusta el video real (incluida su rotación), independientemente de la miniatura. */
+@Composable
+internal actual fun ZetariaFeedVideoSurface(player: VideoPlayer, onTap: () -> Unit) {
+  Box(Modifier.fillMaxSize()) {
+    AndroidView(
+      factory = { context ->
+        StyledPlayerView(context).apply {
+          useController = false
+          resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+          setKeepContentOnPlayerReset(true)
+        }
+      },
+      modifier = Modifier.fillMaxSize(),
+      onRelease = { it.player = null },
+      update = { if (it.player !== player.player) it.player = player.player }
+    )
+    Box(Modifier.fillMaxSize().clickable(onClick = onTap))
   }
 }
