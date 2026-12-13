@@ -11,7 +11,7 @@
 - La lista de chats se ordena por el último mensaje real, no por la actividad del feed.
 - Comentarios con foto de perfil, respuestas a comentarios, e imágenes o videos adjuntos; se ve quién reaccionó.
 - A un contacto nuevo se le reenvían tus publicaciones anteriores (con sus comentarios y reacciones); las
-  primeras 20 si se comparte con contactos. «Actualizar» solo lee el Feed.
+  primeras 20 si se comparte con contactos. «Actualizar» reenvía el historial disponible que le falta a cada contacto.
 - Editar publicaciones y comentarios propios (lápiz): texto y también imagen, video o audio (cambiar o quitar;
   las encuestas no se editan). Se ve «editado» y se puede abrir el original.
 - Compartir una publicación (📤): en tu propio Feed o hacia otra app del teléfono, con su imagen, video o audio.

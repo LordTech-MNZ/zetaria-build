@@ -959,12 +959,33 @@ private suspend fun zfGetChatQuiet(rh: Long?, info: ChatInfo, pagination: ChatPa
 private val zfScanGate = Semaphore(4)
 
 /** Devuelve true si se leyeron todos los chats sin errores. Los lee en paralelo (hasta 4 a la vez) para que abrir el Feed sea más rápido. */
-private suspend fun zfRefresh(): Boolean {
+// Los comentarios también consumen filas. Continuar hasta agotar el historial al sincronizar.
+private suspend fun zfHistory(c: Chat, uid: Long, full: Boolean): List<ZfEvent>? {
+  val events = ArrayList<ZfEvent>()
+  val cursors = HashSet<Long>()
+  val count = 100
+  var page: ChatPagination = ChatPagination.Last(count)
+  while (true) {
+    currentCoroutineContext().ensureActive()
+    if (chatModel.currentUser.value?.userId != uid) return null
+    val chat = zfGetChatQuiet(c.remoteHostId, c.chatInfo, page, ZF_TOK)?.first ?: return null
+    val items = chat.chatItems
+    for (ci in items) {
+      zfEventOf(c.remoteHostId, chat.chatInfo, ci)?.let { events.add(it) }
+    }
+    if (!full || items.size < count) return events
+    val oldest = items.first().id
+    if (!cursors.add(oldest)) return null
+    page = ChatPagination.Before(oldest, count)
+  }
+}
+
+private suspend fun zfRefresh(full: Boolean = false): Boolean {
   if (chatModel.chatRunning.value != true) return false
   if (!zfRefreshing.compareAndSet(false, true)) return false
-  withContext(Dispatchers.Main) { zfLoading.value = true }
   var complete = false
   try {
+    withContext(Dispatchers.Main) { zfLoading.value = true }
     val uid = chatModel.currentUser.value?.userId ?: return false
     val chats = withContext(Dispatchers.Main) { zfReadable() }
     val allRead = coroutineScope {
@@ -972,16 +993,13 @@ private suspend fun zfRefresh(): Boolean {
         async {
           zfScanGate.acquire()
           try {
-            val res = zfGetChatQuiet(c.remoteHostId, c.chatInfo, ChatPagination.Last(100), ZF_TOK)
-              ?: return@async false
-            val chat = res.first
-            val list = ArrayList<ZfEvent>()
-            for (ci in chat.chatItems) {
-              val e = zfEventOf(c.remoteHostId, chat.chatInfo, ci)
-              if (e != null) list.add(e)
+            val list = zfHistory(c, uid, full) ?: return@async false
+            withContext(Dispatchers.Main) {
+              if (chatModel.currentUser.value?.userId != uid) false else {
+                zfSetChat(c.chatInfo.id, list)
+                true
+              }
             }
-            withContext(Dispatchers.Main) { if (chatModel.currentUser.value?.userId == uid) zfSetChat(chat.chatInfo.id, list) }
-            true
           } finally {
             zfScanGate.release()
           }
@@ -1011,13 +1029,14 @@ private suspend fun zfRefreshNow(): Boolean {
 
 /**
  * Lee el feed y, si la lectura fue completa, reenvía publicaciones anteriores a contactos que no las tienen.
- * Solo al arrancar. El botón Actualizar llama directamente a zfRefresh y no reenvía nada.
+ * Actualizar recorre todas las páginas y completa el historial pendiente sin el tope automático.
  */
 private suspend fun zfRefreshAll(force: Boolean = false) {
-  if (zfRefresh()) {
+  val uid = chatModel.currentUser.value?.userId ?: return
+  if (zfRefresh(full = force) && uid == chatModel.currentUser.value?.userId) {
     withContext(Dispatchers.Main) { zfSending.value = true }
     try {
-      zfReconcile(force)
+      if (zfGroups(uid).isEmpty()) zfReconcile(force)
     } catch (e: Exception) {
       Log.e(TAG, "zetaria feed reconcile: " + e.stackTraceToString())
     } finally {
@@ -1458,17 +1477,16 @@ private fun zfMarkSent(chat: Chat, pid: String) {
   zfSetFlag(zfSentKey(zfUserId, ci.contact.contactId, pid))
 }
 
-/** ¿Ya le envié a ese chat esta publicación? Llamar desde el hilo principal con el almacén cargado. */
-private fun zfChatHasMyPost(chatId: String, pid: String): Boolean {
-  val m = zfEvents[chatId]
-  if (m != null) {
-    for (e in m.values) {
-      if (e.kind == ZfKind.POST && e.sent && e.pid == pid) return true
-    }
+// Construir el índice una vez por destino, sin recorrer todo el chat por cada publicación.
+private fun zfMissingPosts(posts: List<ZfPost>, chat: Chat, uid: Long, contactId: Long, force: Boolean): List<ZfPost> {
+  val known = HashSet<String>()
+  for (e in zfEvents[chat.id]?.values.orEmpty()) {
+    if (e.sent && e.kind == ZfKind.POST) known.add(e.pid)
   }
-  val ci = zfChatById(chatId)?.chatInfo
-  if (ci is ChatInfo.Direct && zfFlag(zfSentKey(zfUserId, ci.contact.contactId, pid))) return true
-  return false
+  val candidates = posts.asSequence().filter {
+    it.mine && !it.chatId.startsWith("#") && it.pid !in known && !zfFlag(zfSentKey(uid, contactId, it.pid))
+  }
+  return (if (force) candidates else candidates.take(ZF_BACKFILL_POSTS)).toList().asReversed()
 }
 
 /**
@@ -1476,7 +1494,7 @@ private fun zfChatHasMyPost(chatId: String, pid: String): Boolean {
  * (aviso de conexión). refreshed = el almacén ya se acaba de leer completo.
  * Nunca se copian publicaciones de grupos a contactos nuevos.
  */
-private suspend fun zfBackfillContact(user: UserLike, contactId: Long, wait: Boolean, refreshed: Boolean, force: Boolean = false): Boolean {
+private suspend fun zfBackfillContact(user: UserLike, contactId: Long, wait: Boolean, refreshed: Boolean, force: Boolean = false, snapshot: List<ZfPost>? = null): Boolean {
   if (!zfIsActiveUser(user) || zfGroups(user.userId).isNotEmpty()) return false
   val flag = zfBfKey(user.userId, contactId)
   if (!force && zfFlag(flag)) return true
@@ -1493,10 +1511,7 @@ private suspend fun zfBackfillContact(user: UserLike, contactId: Long, wait: Boo
     val chat = found ?: return false
     if (!refreshed && !zfRefreshNow()) return false
     val missing = withContext(Dispatchers.Main) {
-      val list = zfBuildPosts()
-        .filter { it.mine && !it.chatId.startsWith("#") && !zfChatHasMyPost(chat.id, it.pid) }
-        .sortedByDescending { it.tsMs }
-      (if (force) list else list.take(ZF_BACKFILL_POSTS)).reversed()
+      zfMissingPosts(snapshot ?: zfBuildPosts(), chat, user.userId, contactId, force)
     }
     if (missing.isEmpty()) return true
     val maxItems = if (force) Int.MAX_VALUE else ZF_BACKFILL_ITEMS
@@ -1507,6 +1522,7 @@ private suspend fun zfBackfillContact(user: UserLike, contactId: Long, wait: Boo
         withContext(Dispatchers.Main) { zfMarkSent(chat, p.pid) }
       } else {
         allOk = false
+        continue
       }
       delay(150)
       for (cm in p.comments.take(maxItems)) {
@@ -1544,8 +1560,9 @@ private suspend fun zfReconcile(force: Boolean = false) {
     }
     res
   }
+  val snapshot = withContext(Dispatchers.Main) { zfBuildPosts() }
   for (id in ids) {
-    zfBackfillContact(user, id, false, true, force)
+    zfBackfillContact(user, id, false, true, force, snapshot)
   }
 }
 
@@ -1837,11 +1854,9 @@ fun ZetariaFeedScreen() {
   val secondary = MaterialTheme.colors.secondary
   val primary = MaterialTheme.colors.primary
   var showPublish by remember { mutableStateOf(false) }
-  val scope = rememberCoroutineScope()
-
   LaunchedEffect(userId) {
     zfAutoDlMode()
-    withContext(Dispatchers.IO) { zfRefresh() }
+    withContext(Dispatchers.IO) { zfRefresh(full = true) }
   }
   // mientras el feed está abierto, todo lo que llega cuenta como visto
   LaunchedEffect(version) { zfSetSeen(zfNewestOthersMs()) }
@@ -1867,7 +1882,7 @@ fun ZetariaFeedScreen() {
     item(key = "status") {
       Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
-          if (loading || sending) "Actualizando…" else (posts.size.toString() + (if (posts.size == 1) " publicación" else " publicaciones")),
+          if (sending) "Enviando historial…" else if (loading) "Actualizando…" else (posts.size.toString() + (if (posts.size == 1) " publicación" else " publicaciones")),
           Modifier.weight(1f),
           fontSize = 12.sp,
           color = secondary
@@ -1877,7 +1892,7 @@ fun ZetariaFeedScreen() {
           fontSize = 13.sp,
           color = primary,
           modifier = Modifier
-            .clickable(enabled = !loading && !sending) { scope.launch(Dispatchers.IO) { zfRefresh() } }
+            .clickable(enabled = !loading && !sending) { withLongRunningApi { zfRefreshAll(force = true) } }
             .padding(8.dp)
         )
       }

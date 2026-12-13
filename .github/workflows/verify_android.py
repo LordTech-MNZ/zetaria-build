@@ -30,7 +30,8 @@ def verify(mp, feed):
         check(common / "views/chat/ChatView.kt", "if (!zetariaIsFeedItem(cItem)) {",
               "if (zetariaIsFeedItem(item)) return@itemsIndexed", "val prev = newer", "val isLastItem = older == null")
         check(common / "views/chat/group/GroupChatInfoView.kt", "ZetariaGroupFeedOption(chat, currentUser.userId)")
-        check(feed_file, "zfOriginalTargets(p)", "zfRefresh() }", 'it.mine && !it.chatId.startsWith("#")',
+        check(feed_file, "zfOriginalTargets(p)", "withLongRunningApi { zfRefreshAll(force = true) }",
+              "zfRefresh(full = force)", "ChatPagination.Before(oldest, count)", "zfMissingPosts(", 'it.mine && !it.chatId.startsWith("#")',
               "if (cInfo !is ChatInfo.Direct) return", "zfBuildScope", "zfAudience()")
         check(android / "views/chat/item/ZetariaFeed.android.kt", "RESIZE_MODE_FIT")
         check(common / "views/chatlist/ChatPreviewView.kt", "val chat = zetariaPreviewChat(chat)")
