@@ -12,6 +12,11 @@ actual fun zetariaThumb(path: String, px: Int, video: Boolean): ImageBitmap? {
       val r = MediaMetadataRetriever()
       try {
         r.setDataSource(path)
+        if (android.os.Build.VERSION.SDK_INT >= 27) {
+          r.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, px, px)?.let {
+            return it.asImageBitmap()
+          }
+        }
         val frame = r.getFrameAtTime(0) ?: return null
         val side = maxOf(frame.width, frame.height).coerceAtLeast(1)
         val scale = px.toFloat() / side
@@ -27,7 +32,7 @@ actual fun zetariaThumb(path: String, px: Int, video: Boolean): ImageBitmap? {
     BitmapFactory.decodeFile(path, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
-    while (bounds.outWidth / (sample * 2) >= px && bounds.outHeight / (sample * 2) >= px) sample *= 2
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample >= 2 * px) sample *= 2
     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
     return BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
   } catch (e: Throwable) {

@@ -279,7 +279,7 @@ private fun ZetariaGifPanel(chatsCtx: ChatModel.ChatsContext, chat: Chat, onDism
             if (reset) results.clear()
             results.addAll(r.items)
             page = p
-            hasNext = r.hasNext
+            hasNext = r.hasNext && r.items.isNotEmpty()
             error = null
           }
         }
@@ -292,8 +292,14 @@ private fun ZetariaGifPanel(chatsCtx: ChatModel.ChatsContext, chat: Chat, onDism
   }
 
   LaunchedEffect(consent, apiKey, query) {
-    if (consent && apiKey.isNotBlank()) {
-      if (results.isNotEmpty() || query.isNotEmpty()) delay(450)
+    gen[0]++
+    val debounce = results.isNotEmpty() || query.isNotEmpty()
+    results.clear()
+    hasNext = false
+    error = null
+    loading = consent && apiKey.isNotBlank()
+    if (loading) {
+      if (debounce) delay(450)
       load(true)
     }
   }
@@ -423,7 +429,11 @@ private fun ZetariaGifPanel(chatsCtx: ChatModel.ChatsContext, chat: Chat, onDism
                   CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                 }
               } else if (hasNext && results.isNotEmpty()) {
-                LaunchedEffect(results.size) { load(false) }
+                if (error != null) {
+                  TextButton(onClick = { load(false) }) { Text("Reintentar") }
+                } else {
+                  LaunchedEffect(results.size) { load(false) }
+                }
               }
             }
           }

@@ -117,7 +117,12 @@ private suspend fun zuDescargarEInstalar(context: Context, info: ZuInfo, onProgr
     params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
   }
   val id = installer.createSession(params)
-  val session = installer.openSession(id)
+  val session = try {
+    installer.openSession(id)
+  } catch (e: Exception) {
+    runCatching { installer.abandonSession(id) }
+    throw e
+  }
   var confirmada = false
   try {
     val conn = URL(info.url).openConnection() as HttpURLConnection
@@ -128,6 +133,7 @@ private suspend fun zuDescargarEInstalar(context: Context, info: ZuInfo, onProgr
       if (conn.responseCode != 200) throw IllegalStateException("La descarga respondió ${conn.responseCode}")
       val total = if (info.size > 0) info.size else conn.contentLengthLong
       var hecho = 0L
+      var ultimoPorcentaje = -1
       conn.inputStream.use { input ->
         session.openWrite("zetaria.apk", 0, if (total > 0) total else -1L).use { out ->
           val buf = ByteArray(64 * 1024)
@@ -137,7 +143,14 @@ private suspend fun zuDescargarEInstalar(context: Context, info: ZuInfo, onProgr
             if (n < 0) break
             out.write(buf, 0, n)
             hecho += n
-            if (total > 0) onProgress((hecho.toFloat() / total).coerceIn(0f, 1f))
+            if (total > 0) {
+              val progreso = (hecho.toFloat() / total).coerceIn(0f, 1f)
+              val porcentaje = (progreso * 100).toInt()
+              if (porcentaje != ultimoPorcentaje) {
+                ultimoPorcentaje = porcentaje
+                withContext(Dispatchers.Main) { onProgress(progreso) }
+              }
+            }
           }
           session.fsync(out)
         }
@@ -148,6 +161,7 @@ private suspend fun zuDescargarEInstalar(context: Context, info: ZuInfo, onProgr
     }
     val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
     val pending = PendingIntent.getBroadcast(context, id, Intent(ZU_ACTION).setPackage(context.packageName), flags)
+    ensureActive()
     session.commit(pending.intentSender)
     confirmada = true
   } finally {
@@ -197,7 +211,7 @@ actual fun ZetariaUpdateHost() {
     ZuReceiver { status, msg ->
       val info = ultima
       when (status) {
-        PackageInstaller.STATUS_SUCCESS -> {}
+        PackageInstaller.STATUS_SUCCESS -> state = ZuState.Idle
         PackageInstaller.STATUS_PENDING_USER_ACTION -> if (info != null) state = ZuState.Installing(info)
         PackageInstaller.STATUS_FAILURE_ABORTED -> if (info != null) state = ZuState.Available(info)
         else -> if (info != null) state = ZuState.Failed(info, msg ?: "Error $status del instalador")
@@ -215,12 +229,13 @@ actual fun ZetariaUpdateHost() {
   // Una sola comprobación por arranque de la app
   LaunchedEffect(Unit) {
     if (zuYaComprobado) return@LaunchedEffect
-    zuYaComprobado = true
     delay(2500)
+    if (state !is ZuState.Idle || zuYaComprobado) return@LaunchedEffect
+    zuYaComprobado = true
     try {
       val info = zuBuscarUltima()
       Log.d(ZU_TAG, "Compilación instalada: ${ZetariaUpdateConfig.BUILD_NUMBER}; última publicada: ${info.build}")
-      if (info.build > ZetariaUpdateConfig.BUILD_NUMBER) {
+      if (state is ZuState.Idle && info.build > ZetariaUpdateConfig.BUILD_NUMBER) {
         ultima = info
         state = ZuState.Available(info)
       }
@@ -232,7 +247,7 @@ actual fun ZetariaUpdateHost() {
   // Botón «Buscar actualizaciones» de Configuración: siempre da respuesta (hay versión nueva / estás al día / error)
   val pedidas = ZetariaUpdateBus.checkRequests
   LaunchedEffect(pedidas) {
-    if (pedidas == 0 || state is ZuState.Downloading) return@LaunchedEffect
+    if (pedidas == 0 || state is ZuState.Downloading || state is ZuState.Installing) return@LaunchedEffect
     state = ZuState.Checking
     try {
       val info = zuBuscarUltima()

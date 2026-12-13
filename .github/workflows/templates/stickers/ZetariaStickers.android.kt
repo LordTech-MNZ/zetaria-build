@@ -43,7 +43,8 @@ import coil.decode.ImageDecoderDecoder
 import coil.request.ImageRequest
 import coil.size.Size
 import kotlinx.coroutines.*
-import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
@@ -119,39 +120,61 @@ private fun zsAddToPack(dir: File, title: String, items: List<Pair<String, ByteA
   return added
 }
 
-private class ZsZip(val title: String?, val stickers: List<Pair<String, ByteArray>>, val skipped: Int)
+// Se procesa una entrada a la vez. Una entrada demasiado grande no se guarda.
+private fun InputStream.zsReadLimited(limit: Int): ByteArray? {
+  val out = ByteArrayOutputStream()
+  val buf = ByteArray(16384)
+  while (true) {
+    val n = read(buf)
+    if (n < 0) return out.toByteArray()
+    if (n > limit - out.size()) return null
+    out.write(buf, 0, n)
+  }
+}
 
-/** Lee un .wastickers (WhatsApp) o un .zip: imágenes + title.txt opcional; ignora tray y formatos no compatibles */
-private fun zsReadZip(bytes: ByteArray): ZsZip {
-  var title: String? = null
-  val stickers = ArrayList<Pair<String, ByteArray>>()
+private fun zsReadZip(input: InputStream, dir: File, fallback: String): Pair<Int, Int> {
+  var title = fallback
+  val files = mutableListOf<Pair<String, File>>()
   var skipped = 0
-  ZipInputStream(ByteArrayInputStream(bytes)).use { zin ->
-    var e = zin.nextEntry
-    while (e != null) {
-      val ename = e.name
-      if (!e.isDirectory && !ename.contains("__MACOSX")) {
-        val base = ename.substringAfterLast('/')
-        val lower = base.lowercase()
-        val data = zin.readBytes()
-        val ext = zsExt(lower)
-        if (lower == "title.txt") {
-          title = String(data, Charsets.UTF_8).trim().lines().firstOrNull()?.trim()
-        } else if (lower.endsWith(".txt") || lower.endsWith(".json")) {
-          // metadatos: se ignoran
-        } else if (lower.startsWith("tray")) {
-          // icono del paquete: se ignora
-        } else if (ext in ZS_EXT && stickers.size < 300) {
-          stickers.add(base to data)
-        } else {
-          skipped++
-        }
+  var candidates = 0
+  ZipInputStream(input).use { zin ->
+    while (true) {
+      val entry = zin.nextEntry ?: break
+      if (entry.isDirectory || entry.name.contains("__MACOSX")) continue
+      val base = entry.name.substringAfterLast('/')
+      val lower = base.lowercase()
+      if (lower == "title.txt") {
+        zin.zsReadLimited(4096)?.toString(Charsets.UTF_8)?.trim()?.lineSequence()?.firstOrNull()
+          ?.trim()?.takeIf { it.isNotEmpty() }?.let { title = it }
+        continue
       }
-      e = zin.nextEntry
+      if (lower.endsWith(".txt") || lower.endsWith(".json") || lower.startsWith("tray")) continue
+      val ext = zsExt(lower)
+      if (ext !in ZS_EXT || candidates++ >= 300) {
+        skipped++
+        continue
+      }
+      val data = zin.zsReadLimited(ZS_MAX_BYTES)
+      if (data == null || !zsIsImage(data)) {
+        skipped++
+        continue
+      }
+      val f = File(dir, zsMd5(data) + "." + if (ext == "jpeg") "jpg" else ext)
+      if (f.exists()) {
+        skipped++
+        continue
+      }
+      f.writeBytes(data)
+      files.add(base to f)
     }
   }
-  val sorted = stickers.sortedWith(compareBy<Pair<String, ByteArray>>({ it.first.length }, { it.first }))
-  return ZsZip(title, sorted, skipped)
+  if (files.isNotEmpty()) {
+    File(dir, "meta.txt").writeText(title)
+    val now = System.currentTimeMillis()
+    files.sortWith(compareBy({ it.first.length }, { it.first }))
+    files.forEachIndexed { i, item -> item.second.setLastModified(now + i) }
+  }
+  return files.size to skipped
 }
 
 private fun zsDisplayName(uri: Uri): String {
@@ -172,52 +195,40 @@ private fun zsImport(uris: List<Uri>): String {
   var added = 0
   var skipped = 0
   var packs = 0
-  val loose = ArrayList<Pair<String, ByteArray>>()
-  var counter = 0
   for (u in uris) {
     val name = zsDisplayName(u)
-    val bytes = try {
-      androidAppContext.contentResolver.openInputStream(u)?.use { it.readBytes() }
-    } catch (e: Exception) {
-      null
-    }
-    if (bytes == null) {
-      skipped++
-      continue
-    }
     val lower = name.lowercase()
-    val isZip = lower.endsWith(".wastickers") || lower.endsWith(".zip") ||
-      (bytes.size > 3 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte())
-    if (isZip) {
-      val z = try {
-        zsReadZip(bytes)
-      } catch (e: Exception) {
-        null
+    try {
+      val stream = androidAppContext.contentResolver.openInputStream(u) ?: error("Sin datos")
+      stream.buffered().use { input ->
+        input.mark(4)
+        val zip = input.read() == 'P'.code && input.read() == 'K'.code
+        input.reset()
+        if (zip || lower.endsWith(".wastickers") || lower.endsWith(".zip")) {
+          val dir = File(zsRoot(), "${System.currentTimeMillis()}_${java.util.UUID.randomUUID()}")
+          check(dir.mkdir())
+          var keep = false
+          try {
+            val (n, omitted) = zsReadZip(input, dir, name.substringBeforeLast('.'))
+            keep = n > 0
+            if (keep) packs++
+            added += n
+            skipped += omitted
+          } finally {
+            if (!keep) dir.deleteRecursively()
+          }
+        } else if (zsExt(lower) in ZS_EXT) {
+          val data = input.zsReadLimited(ZS_MAX_BYTES)
+          val n = if (data == null) 0 else zsAddToPack(File(zsRoot(), ZS_SAVED_DIR), "Guardados", listOf(name to data))
+          added += n
+          skipped += 1 - n
+        } else {
+          skipped++
+        }
       }
-      if (z == null) {
-        skipped++
-        continue
-      }
-      val title = z.title?.takeIf { it.isNotBlank() } ?: name.substringBeforeLast('.')
-      val dir = File(zsRoot(), "${System.currentTimeMillis()}_${counter++}")
-      val n = zsAddToPack(dir, title, z.stickers)
-      if (n > 0) {
-        packs++
-        added += n
-      } else {
-        dir.deleteRecursively()
-      }
-      skipped += z.skipped + (z.stickers.size - n)
-    } else if (zsExt(lower) in ZS_EXT) {
-      loose.add(name to bytes)
-    } else {
+    } catch (e: Exception) {
       skipped++
     }
-  }
-  if (loose.isNotEmpty()) {
-    val n = zsAddToPack(File(zsRoot(), ZS_SAVED_DIR), "Guardados", loose)
-    added += n
-    skipped += loose.size - n
   }
   return if (added == 0) {
     "No se importó nada: formato no compatible o ya los tenías" + (if (skipped > 0) " ($skipped omitidos)" else "")
@@ -410,15 +421,25 @@ private fun ZetariaStickerPanel(chatsCtx: ChatModel.ChatsContext, chat: Chat, on
   var selected by remember { mutableStateOf("recent") }
   var menuFile by remember { mutableStateOf<File?>(null) }
   var confirmPack by remember { mutableStateOf<ZsPack?>(null) }
-  val packs = remember(version) { zsListPacks() }
-  val recents = remember(version) { zsRecents() }
+  var packs by remember { mutableStateOf<List<ZsPack>>(emptyList()) }
+  var recents by remember { mutableStateOf<List<File>>(emptyList()) }
+  var loaded by remember { mutableStateOf(false) }
   val currentPack = packs.firstOrNull { it.dir.name == selected }
   val current: List<File> = if (selected == "recent") recents else (currentPack?.files ?: emptyList())
   val primary = MaterialTheme.colors.primary
   val secondary = MaterialTheme.colors.secondary
 
-  LaunchedEffect(Unit) {
-    if (zsRecents().isEmpty() && packs.isNotEmpty()) selected = packs.first().dir.name
+  LaunchedEffect(version) {
+    try {
+      val library = withContext(Dispatchers.IO) { zsListPacks() to zsRecents() }
+      packs = library.first
+      recents = library.second
+      if (selected != "recent" && packs.none { it.dir.name == selected }) selected = "recent"
+      if (!loaded && recents.isEmpty() && packs.isNotEmpty()) selected = packs.first().dir.name
+      loaded = true
+    } catch (e: java.io.IOException) {
+      status = "No se pudieron leer los stickers"
+    }
   }
 
   val importLauncher = rememberGetMultipleContentsLauncher { uris ->
@@ -573,10 +594,17 @@ private fun ZetariaStickerPanel(chatsCtx: ChatModel.ChatsContext, chat: Chat, on
       confirmButton = {
         TextButton(onClick = {
           confirmPack = null
-          delPack.files.forEach { zsRemoveRecent(it) }
-          delPack.dir.deleteRecursively()
-          selected = "recent"
-          version++
+          scope.launch {
+            val removed = withContext(Dispatchers.IO) {
+              val ok = delPack.dir.deleteRecursively()
+              // zsRecents ya filtra los archivos inexistentes.
+              runCatching { zsRecentFile().writeText(zsRecents().joinToString("\n") { it.absolutePath }) }
+              ok
+            }
+            if (!removed) status = "No se pudo eliminar todo el paquete"
+            if (selected == delPack.dir.name) selected = "recent"
+            version++
+          }
         }) { Text("Eliminar", color = MaterialTheme.colors.error) }
       },
       dismissButton = { TextButton(onClick = { confirmPack = null }) { Text("Cancelar") } }

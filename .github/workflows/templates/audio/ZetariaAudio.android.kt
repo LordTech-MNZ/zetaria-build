@@ -109,9 +109,15 @@ internal object ZetariaAudioEngine {
         FileInputStream(src).use { mp.setDataSource(it.fd) }
         mp.setOnPreparedListener { m ->
           if (player === m) {
-            durationMs = m.duration
+            try {
+              durationMs = m.duration.coerceAtLeast(0)
+              m.start()
+            } catch (e: IllegalStateException) {
+              stop()
+              failedKey = key
+              return@setOnPreparedListener
+            }
             loading = false
-            m.start()
             playing = true
             handler.removeCallbacks(ticker)
             handler.post(ticker)
@@ -138,8 +144,11 @@ internal object ZetariaAudioEngine {
         throw e
       } catch (e: Exception) {
         try { tmp?.delete() } catch (x: Exception) {}
-        stop()
-        failedKey = key
+        // Una lectura anterior puede fallar después de elegir otro audio.
+        if (isActive) {
+          stop()
+          failedKey = key
+        }
       }
     }
   }

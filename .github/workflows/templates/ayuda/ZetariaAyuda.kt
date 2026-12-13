@@ -25,7 +25,6 @@ import chat.simplex.common.views.usersettings.SettingsActionItem
 import chat.simplex.res.MR
 import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.*
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
@@ -222,10 +221,29 @@ fun ZetariaGuideView() {
 object ZetariaDocs {
   private const val MAX_BYTES = 25 * 1024 * 1024
 
-  fun sha256Hex(bytes: ByteArray): String =
-    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+  private class TooLarge : java.io.IOException()
 
-  private fun looksLikePdf(b: ByteArray): Boolean = b.size > 8 && String(b, 0, 5, Charsets.ISO_8859_1) == "%PDF-"
+  private fun digest(input: java.io.InputStream, copy: File? = null): String {
+    val hash = MessageDigest.getInstance("SHA-256")
+    val buf = ByteArray(16384)
+    var total = 0
+    copy?.outputStream().use { out ->
+      while (true) {
+        val n = input.read(buf)
+        if (n < 0) break
+        total += n
+        if (total > MAX_BYTES) throw TooLarge()
+        hash.update(buf, 0, n)
+        out?.write(buf, 0, n)
+      }
+    }
+    return hash.digest().joinToString("") { "%02x".format(it) }
+  }
+
+  private fun looksLikePdf(file: File): Boolean =
+    file.length() > 8 && file.inputStream().buffered().use { input ->
+      "%PDF-".all { input.read() == it.code }
+    }
 
   private fun localFile(hash: String): File = File(tmpDir, "zetaria_doc_" + hash.take(16) + ".pdf")
 
@@ -237,33 +255,31 @@ object ZetariaDocs {
     val hash = doc.target.lowercase()
     val local = localFile(hash)
     try {
-      if (local.exists() && sha256Hex(local.readBytes()) == hash) return Pair(local, "")
+      if (local.isFile && local.length() <= MAX_BYTES && local.inputStream().use { digest(it) } == hash) return Pair(local, "")
       val c = URL(ZetariaAuthority.docUrl() + "?v=" + hash.take(12)).openConnection() as HttpURLConnection
       c.connectTimeout = 15000
       c.readTimeout = 30000
       c.requestMethod = "GET"
-      if (c.responseCode != 200) {
-        return Pair(null, "El PDF todavía no está en el repositorio (código " + c.responseCode + "). Inténtalo de nuevo en unos minutos.")
-      }
-      val out = ByteArrayOutputStream()
-      val buf = ByteArray(16384)
-      var total = 0
-      c.inputStream.use { ins ->
-        while (true) {
-          val n = ins.read(buf)
-          if (n < 0) break
-          total += n
-          if (total > MAX_BYTES) return Pair(null, "El PDF es demasiado grande.")
-          out.write(buf, 0, n)
+      try {
+        if (c.responseCode != 200) {
+          return Pair(null, "El PDF todavía no está disponible (código " + c.responseCode + ").")
         }
+        tmpDir.mkdirs()
+        val tmp = File.createTempFile("zetaria_doc_", ".part", tmpDir)
+        try {
+          if (c.inputStream.use { digest(it, tmp) } != hash) {
+            return Pair(null, "El PDF del repositorio aún no coincide con el que firmó la Autoridad. Inténtalo en unos minutos.")
+          }
+          check(tmp.renameTo(local))
+          return Pair(local, "")
+        } finally {
+          tmp.delete()
+        }
+      } finally {
+        c.disconnect()
       }
-      val bytes = out.toByteArray()
-      if (sha256Hex(bytes) != hash) {
-        return Pair(null, "El PDF del repositorio aún no coincide con el que firmó la Autoridad (puede ser la caché de GitHub). Inténtalo en unos minutos.")
-      }
-      tmpDir.mkdirs()
-      local.writeBytes(bytes)
-      return Pair(local, "")
+    } catch (e: TooLarge) {
+      return Pair(null, "El PDF es demasiado grande.")
     } catch (e: Exception) {
       Log.e(TAG, "zetaria doc: " + e.stackTraceToString())
       return Pair(null, "No se pudo descargar el documento. Revisa tu conexión.")
@@ -273,13 +289,18 @@ object ZetariaDocs {
   /** Autoridad: lee el PDF elegido y devuelve (sha256, "") o (null, motivo). Deja una copia local para poder leerlo ya. */
   fun importPicked(uri: URI): Pair<String?, String> {
     return try {
-      val bytes = uri.inputStream()?.use { it.readBytes() } ?: return Pair(null, "No se pudo leer el archivo.")
-      if (bytes.size > MAX_BYTES) return Pair(null, "El PDF pesa más de 25 MB.")
-      if (!looksLikePdf(bytes)) return Pair(null, "Ese archivo no parece un PDF.")
-      val hash = sha256Hex(bytes)
       tmpDir.mkdirs()
-      localFile(hash).writeBytes(bytes)
-      Pair(hash, "")
+      val tmp = File.createTempFile("zetaria_doc_", ".part", tmpDir)
+      try {
+        val hash = uri.inputStream()?.use { digest(it, tmp) } ?: return Pair(null, "No se pudo leer el archivo.")
+        if (!looksLikePdf(tmp)) return Pair(null, "Ese archivo no parece un PDF.")
+        check(tmp.renameTo(localFile(hash)))
+        Pair(hash, "")
+      } finally {
+        tmp.delete()
+      }
+    } catch (e: TooLarge) {
+      Pair(null, "El PDF pesa más de 25 MB.")
     } catch (e: Exception) {
       Log.e(TAG, "zetaria doc import: " + e.stackTraceToString())
       Pair(null, "No se pudo leer el archivo.")

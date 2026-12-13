@@ -109,7 +109,7 @@ class ZetariaTally(
 )
 
 fun zetariaTally(items: List<ChatItem>, poll: ChatItem, chat: Chat, n: Int): ZetariaTally {
-  val ck = chat.id + ":" + poll.id
+  val ck = "${chat.remoteHostId}:${chatModel.currentUser.value?.userId}:${chat.id}:${poll.id}"
   val votes = zpVotesCache.getOrPut(ck) { HashMap() }
   val authorKey = zpVoterKey(poll.chatDir)
   for (ci in items) {
@@ -147,6 +147,15 @@ fun zetariaTally(items: List<ChatItem>, poll: ChatItem, chat: Chat, n: Int): Zet
 // ---------------------------------------------------------------------------
 // Envío (igual que el compositor: mismo API y mismo alta en la lista del chat)
 // ---------------------------------------------------------------------------
+private suspend fun zpTrySend(chat: Chat, ctx: ChatModel.ChatsContext, text: String, quote: Long?): Boolean =
+  try {
+    withContext(Dispatchers.IO) { zpSend(chat, ctx, text, quote) }
+  } catch (e: CancellationException) {
+    throw e
+  } catch (e: Exception) {
+    false
+  }
+
 private suspend fun zpSend(chat: Chat, chatsCtx: ChatModel.ChatsContext, text: String, quotedItemId: Long?): Boolean {
   val cInfo = chat.chatInfo
   val mc = MsgContent.MCText(text)
@@ -192,11 +201,11 @@ private fun ZpIndicator(selected: Boolean, square: Boolean, color: Color) {
 @Composable
 fun ZetariaPollCard(chatsCtx: ChatModel.ChatsContext, chat: Chat, ci: ChatItem) {
   val poll = zetariaParsePollText(ci.content.text) ?: return
-  val items = chatsCtx.chatItems.value
-  val size = items.size
-  val t = remember(size, ci.id) { zetariaTally(items, ci, chat, poll.options.size) }
+  val items = chatsCtx.chatItems.value.toList()
+  val t = remember(items, ci.id, chat.remoteHostId, chat.id, chatModel.currentUser.value?.userId, poll.options.size) { zetariaTally(items, ci, chat, poll.options.size) }
   var pending by remember(ci.id, t.mine) { mutableStateOf(t.mine) }
-  var busy by remember { mutableStateOf(false) }
+  var busy by remember(ci.id) { mutableStateOf(false) }
+  var voteFailed by remember(ci.id) { mutableStateOf(false) }
   var showVoters by remember { mutableStateOf(false) }
   var confirmClose by remember { mutableStateOf(false) }
   val scope = rememberCoroutineScope()
@@ -208,11 +217,13 @@ fun ZetariaPollCard(chatsCtx: ChatModel.ChatsContext, chat: Chat, ci: ChatItem) 
   fun send(text: String) {
     if (busy) return
     busy = true
-    scope.launch(Dispatchers.IO) {
+    voteFailed = false
+    scope.launch {
       try {
-        zpSend(chat, chatsCtx, text, ci.id)
+        voteFailed = !zpTrySend(chat, chatsCtx, text, ci.id)
+        if (voteFailed) pending = t.mine
       } finally {
-        withContext(Dispatchers.Main) { busy = false }
+        busy = false
       }
     }
   }
@@ -239,6 +250,7 @@ fun ZetariaPollCard(chatsCtx: ChatModel.ChatsContext, chat: Chat, ci: ChatItem) 
       color = secondary
     )
     Spacer(Modifier.height(4.dp))
+    if (voteFailed) Text("No se pudo enviar. Inténtalo de nuevo.", color = MaterialTheme.colors.error)
     Text(poll.question, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = onBg)
     Spacer(Modifier.height(6.dp))
     poll.options.forEachIndexed { i, opt ->
@@ -380,28 +392,40 @@ fun ZetariaPollEventLine(chat: Chat, ci: ChatItem) {
 // ---------------------------------------------------------------------------
 @Composable
 fun ZetariaPollHost(chatsCtx: ChatModel.ChatsContext, chat: Chat, attachmentOption: MutableState<AttachmentOption?>) {
-  var show by remember { mutableStateOf(false) }
+  var show by remember(chat.remoteHostId, chat.id) { mutableStateOf(false) }
+  var sending by remember(chat.remoteHostId, chat.id) { mutableStateOf(false) }
+  var failed by remember(chat.remoteHostId, chat.id) { mutableStateOf(false) }
   val scope = rememberCoroutineScope()
   LaunchedEffect(attachmentOption.value) {
     if (attachmentOption.value == AttachmentOption.Poll) {
       attachmentOption.value = null
+      failed = false
       show = true
     }
   }
   if (show) {
-    ZetariaPollCreateDialog(onDismiss = { show = false }) { question, options, multi ->
-      show = false
+    ZetariaPollCreateDialog(sending, failed, onDismiss = { if (!sending) show = false }) { question, options, multi ->
+      if (sending) return@ZetariaPollCreateDialog
+      sending = true
+      failed = false
       val sb = StringBuilder(ZP_POLL).append(question.replace("\n", " "))
       for (o in options) {
         sb.append("\n").append(if (multi) "□ " else "○ ").append(o.replace("\n", " "))
       }
-      scope.launch(Dispatchers.IO) { zpSend(chat, chatsCtx, sb.toString(), null) }
+      scope.launch {
+        try {
+          failed = !zpTrySend(chat, chatsCtx, sb.toString(), null)
+          if (!failed) show = false
+        } finally {
+          sending = false
+        }
+      }
     }
   }
 }
 
 @Composable
-private fun ZetariaPollCreateDialog(onDismiss: () -> Unit, onCreate: (String, List<String>, Boolean) -> Unit) {
+private fun ZetariaPollCreateDialog(sending: Boolean, failed: Boolean, onDismiss: () -> Unit, onCreate: (String, List<String>, Boolean) -> Unit) {
   var question by remember { mutableStateOf("") }
   val options = remember { mutableStateListOf("", "") }
   var multi by remember { mutableStateOf(false) }
@@ -411,6 +435,7 @@ private fun ZetariaPollCreateDialog(onDismiss: () -> Unit, onCreate: (String, Li
   Dialog(onDismissRequest = onDismiss) {
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colors.background) {
       Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+        if (failed) Text("No se pudo enviar. Inténtalo de nuevo.", color = MaterialTheme.colors.error)
         Text("Nueva encuesta", fontSize = 18.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
         OutlinedTextField(
@@ -453,8 +478,8 @@ private fun ZetariaPollCreateDialog(onDismiss: () -> Unit, onCreate: (String, Li
           Switch(multi, { multi = it })
         }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
-          TextButton(onClick = onDismiss) { Text("Cancelar") }
-          TextButton(onClick = { onCreate(question.trim(), cleaned, multi) }, enabled = valid) { Text("Crear") }
+          TextButton(onClick = onDismiss, enabled = !sending) { Text("Cancelar") }
+          TextButton(onClick = { onCreate(question.trim(), cleaned, multi) }, enabled = valid && !sending) { Text(if (sending) "Enviando…" else "Crear") }
         }
       }
     }

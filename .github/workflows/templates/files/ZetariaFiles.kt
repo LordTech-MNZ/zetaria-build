@@ -58,7 +58,7 @@ expect fun zetariaThumb(path: String, px: Int, video: Boolean): ImageBitmap?
 
 @Composable
 fun ZetariaFilesView(appFilesCountAndSize: MutableState<Pair<Int, Long>>) {
-  val files = remember { mutableStateListOf<ZFile>() }
+  var files by remember { mutableStateOf<List<ZFile>>(emptyList()) }
   val selected = remember { mutableStateListOf<String>() }
   val loading = remember { mutableStateOf(true) }
   val sortBySize = remember { mutableStateOf(true) }
@@ -67,18 +67,22 @@ fun ZetariaFilesView(appFilesCountAndSize: MutableState<Pair<Int, Long>>) {
 
   suspend fun load() {
     val list = withContext(Dispatchers.IO) { zListFiles() }
-    files.clear()
-    files.addAll(list)
-    selected.removeAll { n -> list.none { it.name == n } }
+    files = list
+    val existing = list.mapTo(HashSet()) { it.name }
+    selected.removeAll { it !in existing }
     loading.value = false
   }
   LaunchedEffect(Unit) { load() }
 
-  val visible = files
-    .filter { filter.value == null || zKindOf(it.name) == filter.value }
-    .let { l -> if (sortBySize.value) l.sortedByDescending { it.size } else l.sortedByDescending { it.modified } }
-  val selectedSize = files.filter { it.name in selected }.sumOf { it.size }
-  val allSelected = visible.isNotEmpty() && visible.all { it.name in selected }
+  val visible = remember(files, filter.value, sortBySize.value) {
+    val kind = filter.value
+    val matching = if (kind == null) files else files.filter { zKindOf(it.name) == kind }
+    if (sortBySize.value) matching.sortedByDescending { it.size } else matching.sortedByDescending { it.modified }
+  }
+  val total = remember(files) { files.sumOf { it.size } }
+  val selectedNames = selected.toSet()
+  val selectedSize = files.sumOf { if (it.name in selectedNames) it.size else 0L }
+  val allSelected = visible.isNotEmpty() && visible.all { it.name in selectedNames }
 
   fun deleteSelected() {
     val names = selected.toList()
@@ -102,7 +106,7 @@ fun ZetariaFilesView(appFilesCountAndSize: MutableState<Pair<Int, Long>>) {
             }
           }
           clearImageCaches()
-          appFilesCountAndSize.value = directoryFileCountAndSize(appFilesDir.absolutePath)
+          appFilesCountAndSize.value = withContext(Dispatchers.IO) { directoryFileCountAndSize(appFilesDir.absolutePath) }
           selected.clear()
           load()
         }
@@ -116,7 +120,6 @@ fun ZetariaFilesView(appFilesCountAndSize: MutableState<Pair<Int, Long>>) {
       item { AppBarTitle(ztF("Archivos pesados", "Large files")) }
       item {
         Column(Modifier.padding(horizontal = DEFAULT_PADDING)) {
-          val total = files.sumOf { it.size }
           Text(
             if (loading.value) ztF("Leyendo archivos…", "Reading files…")
             else if (files.isEmpty()) ztF("No hay archivos guardados.", "No saved files.")
@@ -125,11 +128,11 @@ fun ZetariaFilesView(appFilesCountAndSize: MutableState<Pair<Int, Long>>) {
           )
           Spacer(Modifier.height(8.dp))
           Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ZChip(ztF("Todo", "All"), filter.value == null) { filter.value = null }
-            ZChip(ztF("Videos", "Videos"), filter.value == ZKind.VIDEO) { filter.value = ZKind.VIDEO }
-            ZChip(ztF("Imágenes", "Images"), filter.value == ZKind.IMAGE) { filter.value = ZKind.IMAGE }
-            ZChip(ztF("Audio", "Audio"), filter.value == ZKind.AUDIO) { filter.value = ZKind.AUDIO }
-            ZChip(ztF("Otros", "Other"), filter.value == ZKind.OTHER) { filter.value = ZKind.OTHER }
+            ZChip(ztF("Todo", "All"), filter.value == null) { if (filter.value != null) selected.clear(); filter.value = null }
+            ZChip(ztF("Videos", "Videos"), filter.value == ZKind.VIDEO) { if (filter.value != ZKind.VIDEO) selected.clear(); filter.value = ZKind.VIDEO }
+            ZChip(ztF("Imágenes", "Images"), filter.value == ZKind.IMAGE) { if (filter.value != ZKind.IMAGE) selected.clear(); filter.value = ZKind.IMAGE }
+            ZChip(ztF("Audio", "Audio"), filter.value == ZKind.AUDIO) { if (filter.value != ZKind.AUDIO) selected.clear(); filter.value = ZKind.AUDIO }
+            ZChip(ztF("Otros", "Other"), filter.value == ZKind.OTHER) { if (filter.value != ZKind.OTHER) selected.clear(); filter.value = ZKind.OTHER }
           }
           Spacer(Modifier.height(8.dp))
           Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -146,8 +149,8 @@ fun ZetariaFilesView(appFilesCountAndSize: MutableState<Pair<Int, Long>>) {
         }
       }
       items(visible, key = { it.name }) { f ->
-        ZFileRow(f, f.name in selected) {
-          if (f.name in selected) selected.remove(f.name) else selected.add(f.name)
+        ZFileRow(f, f.name in selectedNames) {
+          if (f.name in selectedNames) selected.remove(f.name) else selected.add(f.name)
         }
       }
     }

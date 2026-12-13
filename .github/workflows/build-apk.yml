@@ -61,7 +61,6 @@ jobs:
           bash "$SCRIPT" src/apps/multiplatform
 
       - name: Quitar banner de crowdfunding y su espacio
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name remove_banner_space.py | head -1)
           echo "Usando: $SCRIPT"
@@ -69,7 +68,6 @@ jobs:
 
       - name: Audios en el chat (botón Audio + reproductor)
         # Si el código de SimpleX no coincide, el script no modifica nada y el build sigue sin audio.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name audio_files.py | head -1)
           echo "Usando: $SCRIPT"
@@ -77,7 +75,6 @@ jobs:
 
       - name: Encuestas (botón Encuesta + tarjeta con votos)
         # Si el código de SimpleX no coincide, el script no modifica nada y el build sigue sin encuestas.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name polls.py | head -1)
           echo "Usando: $SCRIPT"
@@ -85,7 +82,6 @@ jobs:
 
       - name: Stickers (botón Stickers + panel + importar)
         # Necesita el paso de Encuestas. Si algo no coincide, no modifica nada y el build sigue sin stickers.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name stickers.py | head -1)
           echo "Usando: $SCRIPT"
@@ -94,7 +90,6 @@ jobs:
       - name: GIFs (botón GIFs + buscador KLIPY)
         # Necesita el paso de Stickers. Si algo no coincide, no modifica nada y el build sigue sin GIFs.
         # El secreto KLIPY_API_KEY es OPCIONAL: si no existe, el usuario pega su clave dentro de la app.
-        continue-on-error: true
         env:
           KLIPY_API_KEY: ${{ secrets.KLIPY_API_KEY }}
         run: |
@@ -104,7 +99,6 @@ jobs:
 
       - name: Esteganografía y códigos (13 herramientas)
         # Necesita el paso de GIFs. Si algo no coincide, no modifica nada y el build sigue sin esta función.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name stego.py | head -1)
           echo "Usando: $SCRIPT"
@@ -112,7 +106,6 @@ jobs:
 
       - name: Interfaz fluida (transiciones estilo Telegram)
         # Solo animaciones: no mueve ningún botón ni menú. Cada mejora se omite sola si no encaja.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name uifx.py | head -1)
           echo "Usando: $SCRIPT"
@@ -139,7 +132,6 @@ jobs:
 
       - name: QR morados con el logo MNZ
         # Cosmético y transaccional (todo o nada): si no encaja, el build sigue con los QR originales.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name qrstyle.py | head -1)
           echo "Usando: $SCRIPT"
@@ -148,7 +140,6 @@ jobs:
       - name: Logo MNZ en las notificaciones (en vez del símbolo de SimpleX)
         # Cosmético y transaccional (todo o nada): si no encuentra el código de notificaciones, imprime un
         # diagnóstico y el build sigue con el ícono original.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name ntficon.py | head -1)
           echo "Usando: $SCRIPT"
@@ -156,7 +147,6 @@ jobs:
 
       - name: Roles de miembros (asignar roles y renombrarlos con el lápiz)
         # Transaccional (todo o nada): si no encaja con el código de SimpleX, el build sigue sin este botón.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name roles.py | head -1)
           echo "Usando: $SCRIPT"
@@ -164,7 +154,6 @@ jobs:
 
       - name: Llamadas grupales (botón en el grupo, con Jitsi)
         # Transaccional (todo o nada): si no encaja con el código de SimpleX, el build sigue sin llamadas grupales.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name call.py | head -1)
           echo "Usando: $SCRIPT"
@@ -172,7 +161,6 @@ jobs:
 
       - name: Barra del chat (nombre completo en dos líneas, sin quedar bajo los botones)
         # Transaccional (todo o nada): si no encaja con el código de SimpleX, el build sigue sin este arreglo.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name chatbar.py | head -1)
           echo "Usando: $SCRIPT"
@@ -181,7 +169,6 @@ jobs:
       - name: Soporte de Zetaria (sustituye a «Ask SimpleX Team»)
         # Transaccional (todo o nada): si no encaja con el código de SimpleX, el build sigue sin este cambio.
         # La dirección se cambia en support.py (SUPPORT_LINK) o con la variable de repositorio ZETARIA_SUPPORT_LINK.
-        continue-on-error: true
         env:
           ZETARIA_SUPPORT_LINK: ${{ vars.ZETARIA_SUPPORT_LINK }}
         run: |
@@ -191,7 +178,6 @@ jobs:
 
       - name: Explorador de archivos (Datos del chat > ver y eliminar archivos pesados uno a uno)
         # Transaccional (todo o nada): si no encaja con el código de SimpleX, el build sigue sin este botón.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name dbfiles.py | head -1)
           echo "Usando: $SCRIPT"
@@ -199,7 +185,6 @@ jobs:
 
       - name: Cédula del Reino Soberano de Zetaria (reemplaza «Obtener nombre SimpleX»)
         # Transaccional (todo o nada): si no encaja con el código de SimpleX, el build sigue sin la cédula.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name cedula.py | head -1)
           echo "Usando: $SCRIPT"
@@ -207,7 +192,6 @@ jobs:
 
       - name: Animación de arranque (fondo cósmico, estrellas y símbolo MNZ en HD)
         # Transaccional (todo o nada); la parte de la pantalla de inicio del sistema se omite sola si no encaja.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name boot.py | head -1)
           echo "Usando: $SCRIPT"
@@ -217,7 +201,6 @@ jobs:
         # Transaccional (todo o nada): si no encaja con el código de SimpleX, el build sigue sin feed.
         # Para desactivarlo sin tocar el código: Settings > Secrets and variables > Actions > Variables > ZETARIA_FEED = off
         if: ${{ vars.ZETARIA_FEED != 'off' }}
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name feed.py | head -1)
           echo "Usando: $SCRIPT"
@@ -230,7 +213,6 @@ jobs:
         #   ZETARIA_ALLOW_WIPE       = on  (opcional) permite edictos de borrado de datos; por defecto desactivado
         # La llave PRIVADA no va en el repositorio ni en el APK: se queda cifrada en tu teléfono.
         if: ${{ vars.ZETARIA_FEED != 'off' }}
-        continue-on-error: true
         env:
           ZETARIA_AUTHORITY_PUBKEY: ${{ vars.ZETARIA_AUTHORITY_PUBKEY || secrets.ZETARIA_AUTHORITY_PUBKEY }}
           ZETARIA_ALLOW_WIPE: ${{ vars.ZETARIA_ALLOW_WIPE }}
@@ -243,7 +225,6 @@ jobs:
       - name: Ayuda sin rastros de SimpleX, «Sobre Zetaria», donaciones y documento PDF
         # Va DESPUÉS de updater, support y authority. Transaccional (todo o nada): si no encaja, el build sigue con la ayuda original.
         # Canal, correo y repositorio se cambian en ayuda.py (o con ZETARIA_NEWS_LINK / ZETARIA_SUPPORT_EMAIL).
-        continue-on-error: true
         env:
           ZETARIA_REPO: ${{ github.repository }}
           ZETARIA_NEWS_LINK: ${{ vars.ZETARIA_NEWS_LINK }}
@@ -255,7 +236,6 @@ jobs:
 
       - name: Aviso de «Tu red» (servidores de SimpleX por ahora y normas de uso)
         # Transaccional (todo o nada): si no encaja con el código de SimpleX, el build sigue con el texto original.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name network_notice.py | head -1)
           echo "Usando: $SCRIPT"
@@ -263,7 +243,6 @@ jobs:
 
       - name: Carga de chats más rápida (paginación ligera y feed sin competir al arrancar)
         # Transaccional (todo o nada). Va DESPUÉS del Feed.
-        continue-on-error: true
         run: |
           SCRIPT=$(find overlay -name perf.py | head -1)
           echo "Usando: $SCRIPT"
@@ -279,6 +258,11 @@ jobs:
       # descargar en cada compilación y un corte de red de GitHub no obliga a
       # empezar de cero.
       # ---------------------------------------------------------------------
+      - name: Verificar funciones de Android y filtros del Feed
+        env:
+          ZETARIA_FEED: ${{ vars.ZETARIA_FEED }}
+        run: python3 overlay/.github/workflows/verify_android.py src/apps/multiplatform --feed "$ZETARIA_FEED"
+
       - name: Restaurar APK oficial (caché)
         id: apk-cache
         uses: actions/cache/restore@v4
@@ -305,8 +289,8 @@ jobs:
           # GitHub a veces corta la conexión a mitad de la descarga (curl: (56)).
           # Se reintenta con HTTP/1.1 y tiempos límite, y si aun así falla se usa la API con gh.
           valido() {
-            [ -s official.apk ] && unzip -tq official.apk >/dev/null 2>&1 \
-              && unzip -l official.apk | grep -q 'lib/arm64-v8a/libsimplex.so'
+            [ -s official.apk ] && unzip -tq official.apk >/dev/null 2>&1 &&
+              unzip -tq official.apk lib/arm64-v8a/libsimplex.so lib/arm64-v8a/libsupport.so >/dev/null 2>&1
           }
 
           bajado=0
@@ -369,13 +353,17 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses >/dev/null || true
           for intento in 1 2 3; do
-            if "$SDKM" "ndk;23.1.7779620" "cmake;3.22.1" "platforms;android-35"; then
+            if "$SDKM" "ndk;23.1.7779620" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"; then
               break
             fi
             echo "::warning::sdkmanager falló (intento $intento); reintentando en 15 s…"
             sleep 15
           done
-          if [ ! -d "$ANDROID_HOME/ndk/23.1.7779620" ]; then
+          if [ ! -x "$ANDROID_HOME/build-tools/35.0.0/zipalign" ] || [ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ] || [ ! -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake" ]; then
+            echo "::error::Falta Android 35, Build Tools 35.0.0 o CMake 3.22.1."
+            exit 1
+          fi
+          if [ ! -f "$ANDROID_HOME/ndk/23.1.7779620/source.properties" ]; then
             echo "No se pudo instalar el NDK 23.1.7779620. Vuelve a lanzar el workflow."
             exit 1
           fi
@@ -546,17 +534,21 @@ jobs:
       - name: Causa del error (solo si falla)
         if: failure()
         run: |
+          if [ ! -f build.log ]; then
+            echo "El fallo ocurrió antes de iniciar Gradle. Revisa el primer paso fallido."
+            exit 0
+          fi
           echo "=== Errores del compilador Kotlin (líneas e:) ==="
           grep -n "^e: " build.log | head -60 || true
           echo "=== Líneas clave del error ==="
-          grep -n "Caused by\|OutOfMemory\|No space\|Exception:\|What went wrong" -A3 build.log | head -80
+          grep -n "Caused by\|OutOfMemory\|No space\|Exception:\|What went wrong" -A3 build.log | head -80 || true
 
       - name: Firmar APK
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
         run: |
-          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          BT="$ANDROID_HOME/build-tools/35.0.0"
           UNSIGNED=$(find src/apps/multiplatform/android/build/outputs/apk -name "*arm64*release*.apk" | head -1)
           [ -n "$UNSIGNED" ] || { find src/apps/multiplatform/android/build/outputs -name "*.apk"; echo "No se encontró APK arm64"; exit 1; }
           if [ -n "$KEYSTORE_B64" ]; then
@@ -567,9 +559,10 @@ jobs:
             keytool -genkeypair -keystore zetaria.jks -alias zetaria -keyalg RSA -keysize 4096 \
               -validity 36500 -storepass "$PASS" -keypass "$PASS" -dname "CN=Zetaria"
           fi
-          "$BT/zipalign" -f -p 4 "$UNSIGNED" aligned.apk
+          "$BT/zipalign" -f -P 16 4 "$UNSIGNED" aligned.apk
           "$BT/apksigner" sign --ks zetaria.jks --ks-pass pass:"$PASS" --out Zetaria.apk aligned.apk
           "$BT/apksigner" verify Zetaria.apk
+          "$BT/zipalign" -c -P 16 4 Zetaria.apk
 
       - uses: actions/upload-artifact@v4
         with:
